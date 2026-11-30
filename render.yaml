@@ -1,0 +1,36 @@
+# MediCase — Free-Tier Compatible Deployment Blueprint (Render + Static Frontend)
+# NOTE:
+# - No Docker required.
+# - Free web hosting often has ephemeral filesystems: configure a managed PostgreSQL
+#   DATABASE_URL instead of SQLite for persistent academic demonstrations.
+# - `python -m app.db.seed --catalogs-only` seeds only reference catalogs and never
+#   creates default or insecure admin accounts.
+# - Leave GEMINI_API_KEY unset unless using your own free-tier Gemini API key; the app
+#   runs cleanly in deterministic Demo Summary mode without it.
+
+services:
+  - type: web
+    name: medicase-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: alembic upgrade head && python -m app.db.seed --catalogs-only && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: none
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash

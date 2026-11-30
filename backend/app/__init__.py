@@ -1,0 +1,1 @@
+"""MediCase backend package."""
