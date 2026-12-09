@@ -1,62 +1,41 @@
-"""Uploaded medical documents and OCR text extraction models."""
-
-from datetime import datetime
-
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
-
-from app.db.base import Base, TimestampMixin
+from datetime import datetime, timezone
+from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, ForeignKey, Text
+from sqlalchemy.orm import relationship
+from backend.app.db.database import Base
 
 
-class MedicalDocument(Base, TimestampMixin):
-    """Metadata for securely stored medical documents (PDF, JPEG, PNG)."""
-
+class MedicalDocument(Base):
     __tablename__ = "medical_documents"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    encounter_id: Mapped[int] = mapped_column(
-        ForeignKey("encounters.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    patient_id: Mapped[int] = mapped_column(
-        ForeignKey("patients.id", ondelete="RESTRICT"), nullable=False, index=True
-    )
-    document_category: Mapped[str] = mapped_column(String(64), default="other", nullable=False)
-    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
-    stored_filename: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
-    storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
-    mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
-    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    sha256_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
-    extraction_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False, index=True)
-    uploaded_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
-    )
-    uploaded_via: Mapped[str] = mapped_column(String(32), default="staff", nullable=False)
+    id = Column(Integer, primary_key=True, index=True)
+    encounter_id = Column(Integer, ForeignKey("encounters.id", ondelete="CASCADE"), nullable=False, index=True)
+    patient_id = Column(Integer, ForeignKey("patients.id", ondelete="CASCADE"), nullable=False, index=True)
+    original_filename = Column(String(255), nullable=False)
+    storage_filename = Column(String(255), unique=True, nullable=False)
+    file_type = Column(String(100), nullable=False)
+    file_size_bytes = Column(Integer, nullable=False)
+    doc_type = Column(String(50), default="other", nullable=False)  # prescription, lab_report, discharge_summary, investigation_report, other
+    ocr_status = Column(String(30), default="pending", nullable=False)  # pending, processing, completed, failed
+    upload_timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
-    extraction: Mapped["DocumentExtraction | None"] = relationship(
-        back_populates="document", uselist=False
-    )
+    encounter = relationship("Encounter", back_populates="documents")
+    patient = relationship("Patient", back_populates="documents")
+    extractions = relationship("DocumentExtraction", back_populates="document", cascade="all, delete-orphan")
 
 
-class DocumentExtraction(Base, TimestampMixin):
-    """OCR-extracted text and manual corrections preserving raw OCR provenance."""
-
+class DocumentExtraction(Base):
     __tablename__ = "document_extractions"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    document_id: Mapped[int] = mapped_column(
-        ForeignKey("medical_documents.id", ondelete="CASCADE"), unique=True, nullable=False
-    )
-    raw_ocr_text: Mapped[str | None] = mapped_column(Text, nullable=True)
-    corrected_text: Mapped[str | None] = mapped_column(Text, nullable=True)
-    ocr_engine: Mapped[str] = mapped_column(String(64), default="tesseract_js", nullable=False)
-    ocr_language: Mapped[str] = mapped_column(String(32), default="eng+hin", nullable=False)
-    average_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
-    is_manually_corrected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    corrected_by_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
-    )
-    corrected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    id = Column(Integer, primary_key=True, index=True)
+    document_id = Column(Integer, ForeignKey("medical_documents.id", ondelete="CASCADE"), nullable=False, index=True)
+    raw_extracted_text = Column(Text, nullable=False)
+    edited_text = Column(Text, nullable=False)
+    confidence = Column(Float, nullable=True)  # Overall OCR confidence 0.0 - 100.0
+    is_manually_edited = Column(Boolean, default=False, nullable=False)
+    edited_by = Column(String(50), nullable=True)  # patient, clinician, system
+    extracted_entities = Column(Text, nullable=True)  # JSON-encoded findings/entities
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
-    document: Mapped["MedicalDocument"] = relationship(back_populates="extraction")
+    document = relationship("MedicalDocument", back_populates="extractions")
+

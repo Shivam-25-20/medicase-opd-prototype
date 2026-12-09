@@ -1,50 +1,46 @@
-"""Re-export all SQLAlchemy ORM models so Alembic discovers full metadata."""
-
-from app.models.auth import AuditEvent, Role, User, UserSession
-from app.models.clinical import (
-    AllergenCatalog,
-    Allergy,
-    ClinicalNote,
-    EncounterAIDraft,
-    EncounterVital,
-    MedicineIngredientMapping,
-    Prescription,
-    RedFlagEvent,
+from backend.app.db.database import Base
+from backend.app.models.user import UserRole, User, Specialty, DoctorProfile
+from backend.app.models.appointment import (
+    AppointmentStatus,
+    IntakeStatus,
+    BookingChannel,
+    AvailabilityRule,
+    Appointment,
+    KioskVisitCode,
 )
-from app.models.document import DocumentExtraction, MedicalDocument
-from app.models.hospital import AppSetting, Department, DoctorProfile, DoctorSchedule
-from app.models.intake import IntakeTemplate, IntakeTemplateVersion, InterviewAnswer
-from app.models.kiosk import Consent, KioskDevice, VisitCheckinCode
-from app.models.patient import Appointment, Encounter, EncounterStatusHistory, OpdTokenSequence, Patient
+from backend.app.models.patient import Patient
+from backend.app.models.encounter import Encounter
+from backend.app.models.consent import Consent
+from backend.app.models.interview import InterviewAnswer
+from backend.app.models.document import MedicalDocument, DocumentExtraction
+from backend.app.models.summary import ClinicalSummary, SummaryRevision
+from backend.app.models.prescription import PrescriptionStatus, Prescription, PrescriptionItem
+from backend.app.models.vitals import AppointmentVitals
+from backend.app.models.audit import AuditEvent
 
 __all__ = [
-    "AllergenCatalog",
-    "Allergy",
-    "AppSetting",
-    "Appointment",
-    "AuditEvent",
-    "ClinicalNote",
-    "Consent",
-    "Department",
-    "DoctorProfile",
-    "DoctorSchedule",
-    "DocumentExtraction",
-    "Encounter",
-    "EncounterAIDraft",
-    "EncounterStatusHistory",
-    "EncounterVital",
-    "IntakeTemplate",
-    "IntakeTemplateVersion",
-    "InterviewAnswer",
-    "KioskDevice",
-    "MedicalDocument",
-    "MedicineIngredientMapping",
-    "OpdTokenSequence",
-    "Patient",
-    "Prescription",
-    "RedFlagEvent",
-    "Role",
+    "Base",
+    "UserRole",
     "User",
-    "UserSession",
-    "VisitCheckinCode",
+    "Specialty",
+    "DoctorProfile",
+    "AppointmentStatus",
+    "IntakeStatus",
+    "BookingChannel",
+    "AvailabilityRule",
+    "Appointment",
+    "KioskVisitCode",
+    "Patient",
+    "Encounter",
+    "Consent",
+    "InterviewAnswer",
+    "MedicalDocument",
+    "DocumentExtraction",
+    "ClinicalSummary",
+    "SummaryRevision",
+    "PrescriptionStatus",
+    "Prescription",
+    "PrescriptionItem",
+    "AppointmentVitals",
+    "AuditEvent",
 ]

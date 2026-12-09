@@ -1,31 +1,31 @@
-# MediCase — Free-Tier Compatible Deployment Blueprint (Render + Static Frontend)
-# NOTE:
-# - No Docker required.
-# - Free web hosting often has ephemeral filesystems: configure a managed PostgreSQL
-#   DATABASE_URL instead of SQLite for persistent academic demonstrations.
-# - `python -m app.db.seed --catalogs-only` seeds only reference catalogs and never
-#   creates default or insecure admin accounts.
-# - Leave GEMINI_API_KEY unset unless using your own free-tier Gemini API key; the app
-#   runs cleanly in deterministic Demo Summary mode without it.
+# MediCare Integrated — Render Free-Tier Blueprint
+# Paired with Vercel Frontend (frontend/vercel.json) & Supabase PostgreSQL (Transaction or Session Pooler).
+# Notes:
+# - IMPORTANT when replacing medicase-opd-prototype: Render Root Directory MUST be empty (repository root `.`), NOT `backend`.
+# - Configure DATABASE_URL in Render Dashboard to your Supabase Session/Transaction Pooler PostgreSQL URI (IPv4 compatible).
+# - If reusing an older Supabase DB, reset legacy schema tables first (`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`).
+# - Configure CORS_ORIGINS in Render Dashboard to your Vercel deployment URL (comma-separated, never '*').
+# - Optional live showcase seeding: set SEED_DEMO_PASSWORD in Render Dashboard and run `python -m backend.app.db.seed --seed-demo` once in Render Shell.
+# - Leave GEMINI_API_KEY empty to run in deterministic Demo Summary fallback mode.
+# - Uploaded document files on Render free tier use ephemeral disk storage and are not durable across restarts.
 
 services:
   - type: web
-    name: medicase-api
+    name: medicare-opd-backend
     runtime: python
     plan: free
-    rootDir: backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: alembic upgrade head && python -m app.db.seed --catalogs-only && uvicorn app.main:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /health
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/v1/health
     envVars:
-      - key: APP_ENV
+      - key: ENVIRONMENT
         value: production
-      - key: COOKIE_SECURE
-        value: "true"
-      - key: COOKIE_SAMESITE
-        value: none
-      - key: SECRET_KEY
+      - key: JWT_SECRET_KEY
         generateValue: true
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "60"
+      - key: KIOSK_CODE_TTL_MINUTES
+        value: "30"
       - key: DATABASE_URL
         sync: false
       - key: CORS_ORIGINS

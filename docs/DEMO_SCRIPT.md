@@ -1,54 +1,43 @@
-# MediCase Live Academic Demonstration Script
+# MediCare Integrated — 5-Minute Academic Demonstration Script
 
-Use this step-by-step walkthrough during academic project evaluations. Remember that all records are **synthetic**.
-
-## Preparation (Before Demo)
-
-1. Ensure the backend API (`http://localhost:8000`) and frontend (`http://localhost:5173`) are running with seeded synthetic data (`python -m app.db.seed`).
-2. Keep the credentials printed by the seed command handy for:
-   - Receptionist (`reception.demo`)
-   - Triage Nurse (`nurse.demo`)
-   - General Medicine Doctor (`dr.genmed`)
-   - Hospital Admin (`admin.demo`)
-3. Optionally test Gemini AI mode by configuring a valid `GEMINI_API_KEY` in `.env`, or leave it blank to demonstrate deterministic `Demo Summary — Not AI Generated` fallback mode.
+Walk through the complete hospital OPD loop cleanly using only synthetic demonstration accounts.
 
 ---
 
-## Walkthrough Steps (~8–10 Minutes)
+## Preparation (Local Dev)
+1. Start backend (`uvicorn.exe backend.app.main:app --port 8000 --reload`) and frontend (`npm run dev --prefix d:\medikiosk-integrated\frontend`).
+2. Open **http://localhost:5173**.
+3. Sign in locally using any seeded demo email on `/login` alongside your configured `SEED_DEMO_PASSWORD` in `.env` (or watch the backend terminal log for an ephemeral password if unset).
 
-### Step 1: Landing Page & Public Queue Display
-1. Open `http://localhost:5173`. Highlight the **Academic Prototype Banner**, **English / हिन्दी** toggle in the header, and conventional general-hospital OPD scope.
-2. Open `/queue-display` in another tab to show the **Public Waiting-Room Board** — emphasize that patient names, UHIDs, and clinical info are hidden.
+---
 
-### Step 2: Reception Registration, Duplicate Check & Walk-In Token (`/reception`)
-1. Sign in as `reception.demo`.
-2. Click **Register New Synthetic Patient**, enter a name similar to a seeded patient (e.g., `"Ramesh Kumar"`), and click **Check for Duplicates** to show the phonetic/match duplicate alert requiring explicit manual review confirmation.
-3. Cancel registration and instead select seeded patient **`Ramesh Kumar (Synthetic)` (`MC-SYN-2026-0001`)**.
-4. Switch briefly to **Book Appointment**, create a slot, confirm it, or switch to **Walk-In OPD Token**, select **General Medicine** and **Hindi (`हिन्दी`)**, and click **Generate OPD Token & Visit Code**.
-5. Show the generated **Printable OPD Token Slip**, **QR Code**, and single-use check-in code (`MC-XXXX-XXXX`), then click **Test Code in Kiosk**.
+## Minute 1: Role Governance & Reception Walk-In Check-In
+1. Click **Portal Sign In** -> sign in as **SuperAdmin** (`superadmin@medicare.demo`) at `/admin`:
+   - Highlight doctor verification governance (`3 Approved Doctors`, `1 Pending Doctor`) and audit log stream. Sign out.
+2. Sign in as **Reception Desk** (`reception@medicare.demo`) at `/reception`:
+   - Click **New Walk-In Patient**, register a synthetic patient (e.g., `Kiran Patel (Synthetic)`), set a temporary portal password (`must_change_password=True`), select `Hindi`, and assign today's next open slot with Dr. Ananya Sharma.
+   - Click **Confirm Booking & Generate Slip**: highlight the generated printable slip containing **Token OPD-XXX** and single-use **`MK-XXXX-XXXX` code**, explicitly noting **zero passwords are printed on slips**.
 
-### Step 3: Bilingual Patient Kiosk Intake & Emergency Rule (`/checkin` -> `/kiosk/intake/:id`)
-1. Redeem the single-use code (show that reusing the same code fails cleanly).
-2. Point out the bilingual **Digital Consent** screen and accept consent.
-3. On Step 1 (**Present Illness**), enter `"सीने में दर्द और सांस लेने में कठिनाई"` (or English `"Chest pain and breathing difficulty"`), select onset + duration, and click **Save & Continue** to trigger the **Deterministic Emergency Warning Banner** (independent of Gemini).
-4. Show conditional General Medicine questions, optional **Medical Documents & OCR** step (upload a synthetic JPEG/PNG/PDF prescription or run OCR + manual correction), and **Review & Submit**.
-5. Optionally pause for 75 seconds to demonstrate the **15-second inactivity privacy countdown**.
+---
 
-### Step 4: Nurse Triage & Vital Signs (`/nurse`)
-1. Sign in as `nurse.demo`.
-2. Observe the submitted encounter prioritized in the Triage Queue.
-3. Enter vital measurements (e.g. `BP: 134/86`, `Pulse: 96`, `Temp: 39.6°C`, `SpO2: 91%`) — note that unmeasured fields (`RR`, `Height`, `Weight`) remain blank without fabrication.
-4. Click **Save Vital Measurements** to observe automatic demonstration red-flag rules (`DEMO_LOW_SPO2`, `DEMO_HIGH_TEMP`). Acknowledge or escalate a warning event.
+## Minute 2–3: Hospital Digital Machine (Kiosk) Bilingual Intake & Auto-Delivery
+1. Navigate to `/kiosk` (**Hospital Digital Machine**).
+2. Switch the large touch toggle to **हिन्दी** (or keep **English**), enter the `MK-XXXX-XXXX` code, and tap **Start Hospital Kiosk Interview**:
+   - Point out that redeeming the code consumes it immediately (`409 Conflict` if someone retries the same slip).
+3. Grant explicit **Digital Consent** (with Web Speech audio readout option).
+4. Complete the grouped **Guided Clinical Interview**:
+   - Select multiple primary symptoms (or test an emergency symptom rule such as `Chest Pain` + `Shortness of Breath` to demonstrate the live **112 / 108 Emergency Banner**).
+   - Demonstrate Web Speech mic dictation & manual fallback.
+5. On **Document Upload**, drop a synthetic lab/prescription file, watch client-side **Tesseract.js OCR** extraction, edit a line, and click **Proceed to Clinical Summary**.
+6. Highlight the **Delivered to Consulting Doctor** banner and tap **Finish & Exit Kiosk** (clearing the scoped kiosk session token).
 
-### Step 5: Doctor Consultation, Summary Draft, Follow-Up, Allergy Cross-Check & Hindi PDF (`/doctor`)
-1. Sign in as `dr.genmed`, click **Call Next** (watch `/queue-display` update to **Called**), and open the patient workspace.
-2. Click **Generate Demo Summary** (or AI Summary if `GEMINI_API_KEY` is configured). Emphasize explicit provenance badges (`Patient-reported`, `Staff-recorded`, `OCR-Extracted — Unverified`) and clear `Demo Summary — Not AI Generated` labeling when fallback runs.
-3. Open **Follow-Up Comparison** to inspect the automated objective BP comparison against the seeded historical encounter (`148/92 mmHg` -> `134/86 mmHg`).
-4. Open **Clinical Note & Sign-Off**, click **Export PDF** first to verify the unsigned PDF prints **`UNREVIEWED DRAFT — NOT A FINAL CLINICAL RECORD`** alongside properly shaped Devanagari Hindi script.
-5. Open **Prescription & Allergies**, enter `Augmentin 625mg`, and click **Run Allergy Cross-Check** to trigger the `Penicillin` cross-reactivity conflict warning.
-6. Author and **Sign & Finalize Note**, then download the signed PDF again to confirm it now prints **`DOCTOR-REVIEWED & SIGNED`**.
+---
 
-### Step 6: Analytics, Admin Console & Honest Integrations (`/analytics`, `/admin`, `/integrations`)
-1. Sign in as `admin.demo` (or open `/analytics` as doctor) to show real SQL-computed KPIs, Recharts charts, date/department filters, and sample sizes (`n=...`).
-2. Open `/admin` to show revocable Kiosk Device registrations, Department Bilingual Intake Template versioning, and Security Audit Log entries.
-3. Open `/integrations` to point out ABHA/ABDM, HIS/EMR, and FHIR explicitly marked **`Not Connected — Demonstration Only`**.
+## Minute 4–5: Doctor Consultation, Immutable Prescription & PDF Printing
+1. Sign in as **Dr. Ananya Sharma** (`dr.sharma@medicare.demo`) at `/doctor`:
+   - Observe the patient immediately in **Consultation Queue** with **`Summary Delivered`** (`Hospital Kiosk`), Chief Complaint preview, and any **Red-Flag Alert** badge.
+   - Click **Start Consultation**, then open **Open Clinical Summary & Review**.
+   - Review/amend the summary draft (`SummaryEditor`), then open the **Digital Prescription** tab.
+   - Add Diagnosis, add 2 medicines (`Paracetamol 650mg`, `Levocetirizine 5mg`), and click **Officially Issue & Lock Prescription** -> point out permanent immutability (`RX-YYYY-XXXXXX` generated, inputs locked).
+2. Download & open the generated **ReportLab PDF** (`Download Official PDF`), showing synthetic-only disclaimers, medication table, and physician metadata.
+3. Optional quick verification: log in as **Reception** (`/reception`) or the **Patient** (`/patient`) to demonstrate issuing the **Print Rx / PDF** directly from Reception Desk and **My Issued Prescriptions**!

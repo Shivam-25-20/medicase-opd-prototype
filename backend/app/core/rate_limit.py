@@ -1,81 +1,62 @@
-"""Sliding-window and progressive cooldown rate limiter for auth and visit-code endpoints."""
-
-from collections import defaultdict, deque
-from dataclasses import dataclass
-import threading
-import time
+from datetime import datetime, timedelta, timezone
+from threading import Lock
+from typing import Dict, List
 
 
-@dataclass
-class RateLimitDecision:
-    """Result of evaluating a rate-limit bucket."""
+class LoginRateLimiter:
+    """In-memory brute-force protection for authentication attempts.
 
-    allowed: bool
-    retry_after_seconds: int = 0
+    Locks an (email, ip) pair for 15 minutes after 5 consecutive failed logins.
+    """
 
+    def __init__(self, max_attempts: int = 5, lockout_minutes: int = 15):
+        self.max_attempts = max_attempts
+        self.lockout_delta = timedelta(minutes=lockout_minutes)
+        self._failures: Dict[str, List[datetime]] = {}
+        self._locked_until: Dict[str, datetime] = {}
+        self._lock = Lock()
 
-class InMemoryRateLimiter:
-    """Thread-safe progressive rate limiter keyed by IP and normalized account identifier."""
+    @staticmethod
+    def _key(email: str, client_ip: str) -> str:
+        return f"{email.strip().lower()}::{client_ip or 'unknown'}"
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._attempts: dict[str, deque[float]] = defaultdict(deque)
-        self._failures: dict[str, int] = defaultdict(int)
-        self._blocked_until: dict[str, float] = {}
-
-    def reset(self) -> None:
-        """Clear all rate-limit counters (used in automated tests)."""
+    def check_blocked(self, email: str, client_ip: str) -> int:
+        """Return remaining lockout seconds if blocked, else 0."""
+        key = self._key(email, client_ip)
+        now = datetime.now(timezone.utc)
         with self._lock:
-            self._attempts.clear()
-            self._failures.clear()
-            self._blocked_until.clear()
-
-    def check_sliding_window(self, key: str, *, max_requests: int, window_seconds: int) -> RateLimitDecision:
-        """Allow up to max_requests inside a sliding window without permanent lockouts."""
-        now = time.monotonic()
-        with self._lock:
-            bucket = self._attempts[key]
-            cutoff = now - window_seconds
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-            if len(bucket) >= max_requests:
-                retry_after = max(1, int(bucket[0] + window_seconds - now) + 1)
-                return RateLimitDecision(allowed=False, retry_after_seconds=retry_after)
-            bucket.append(now)
-            return RateLimitDecision(allowed=True)
-
-    def check_login_allowed(self, ip_address: str, normalized_identifier: str) -> RateLimitDecision:
-        """Check whether IP or account identifier is currently in temporary cooldown."""
-        now = time.monotonic()
-        with self._lock:
-            for key in (f"ip:{ip_address}", f"acct:{normalized_identifier}"):
-                until = self._blocked_until.get(key, 0.0)
-                if until > now:
-                    return RateLimitDecision(allowed=False, retry_after_seconds=max(1, int(until - now) + 1))
-        return RateLimitDecision(allowed=True)
-
-    def record_login_failure(self, ip_address: str, normalized_identifier: str) -> int:
-        """Apply progressive temporary cooldown after repeated failures without permanent lockout."""
-        now = time.monotonic()
-        cooldown = 0
-        with self._lock:
-            for key in (f"ip:{ip_address}", f"acct:{normalized_identifier}"):
-                self._failures[key] += 1
-                count = self._failures[key]
-                if count >= 5:
-                    # Progressive cooldown capped at 120 seconds (never permanent lockout)
-                    step = min(count - 5, 4)
-                    key_cooldown = min(120, 5 * (2**step))
-                    self._blocked_until[key] = max(self._blocked_until.get(key, 0.0), now + key_cooldown)
-                    cooldown = max(cooldown, key_cooldown)
-        return cooldown
-
-    def record_login_success(self, ip_address: str, normalized_identifier: str) -> None:
-        """Reset failure streaks upon successful authentication."""
-        with self._lock:
-            for key in (f"ip:{ip_address}", f"acct:{normalized_identifier}"):
+            until = self._locked_until.get(key)
+            if until and until > now:
+                return max(1, int((until - now).total_seconds()))
+            if until and until <= now:
+                self._locked_until.pop(key, None)
                 self._failures.pop(key, None)
-                self._blocked_until.pop(key, None)
+        return 0
+
+    def record_failure(self, email: str, client_ip: str) -> int:
+        """Record failed attempt and return remaining attempts before lockout."""
+        key = self._key(email, client_ip)
+        now = datetime.now(timezone.utc)
+        cutoff = now - self.lockout_delta
+        with self._lock:
+            attempts = [ts for ts in self._failures.get(key, []) if ts > cutoff]
+            attempts.append(now)
+            self._failures[key] = attempts
+            if len(attempts) >= self.max_attempts:
+                self._locked_until[key] = now + self.lockout_delta
+                return 0
+            return self.max_attempts - len(attempts)
+
+    def reset(self, email: str, client_ip: str) -> None:
+        key = self._key(email, client_ip)
+        with self._lock:
+            self._failures.pop(key, None)
+            self._locked_until.pop(key, None)
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._failures.clear()
+            self._locked_until.clear()
 
 
-rate_limiter = InMemoryRateLimiter()
+login_rate_limiter = LoginRateLimiter()

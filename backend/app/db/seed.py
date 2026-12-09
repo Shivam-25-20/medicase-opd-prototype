@@ -1,459 +1,547 @@
-"""Idempotent database seeding for reference catalogs and synthetic academic demo data."""
+"""Deterministic Synthetic Seed Data Generator for MediCare Integrated.
+
+DISCLAIMER:
+All users, patient names, licenses, and clinical narratives in this file are
+100% FICTIONAL and SYNTHETIC, constructed strictly for local academic evaluation.
+In production (`ENVIRONMENT=production`), startup seeds only reference specialty catalogs;
+no demo users or synthetic patients are created automatically unless explicitly seeded via CLI with a secret password.
+"""
 
 import argparse
-from datetime import date, datetime, time, timedelta, timezone
-import os
+import json
 import secrets
-from typing import Any
-
-from sqlalchemy import select
+from datetime import date, datetime, time, timedelta, timezone
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
-from app.core.security import hash_secret
-from app.db.session import SessionLocal
-from app.db.seed_data import (
-    ALLERGEN_CATALOG_SEED,
-    COMMON_HISTORY_QUESTIONS,
-    DEFAULT_APP_SETTINGS_SEED,
-    DEPARTMENT_TEMPLATES_SEED,
-    DEPARTMENTS_SEED,
-    MEDICINE_MAPPINGS_SEED,
-    REVIEW_OF_SYSTEMS_QUESTIONS,
-    ROLES_SEED,
+from backend.app.config import settings
+from backend.app.core.security import hash_password
+from backend.app.db.database import Base, SessionLocal, engine
+from backend.app.models.appointment import (
+    Appointment,
+    AppointmentStatus,
+    AvailabilityRule,
+    BookingChannel,
+    IntakeStatus,
 )
-from app.models.clinical import AllergenCatalog, Allergy, EncounterVital, MedicineIngredientMapping
-from app.models.hospital import AppSetting, Department, DoctorProfile, DoctorSchedule
-from app.models.intake import IntakeTemplate, IntakeTemplateVersion
-from app.models.kiosk import KioskDevice
-from app.models.patient import Encounter, EncounterStatusHistory, OpdTokenSequence, Patient
-from app.models.auth import Role, User
+from backend.app.models.audit import AuditEvent
+from backend.app.models.consent import Consent
+from backend.app.models.document import DocumentExtraction, MedicalDocument
+from backend.app.models.encounter import Encounter
+from backend.app.models.interview import InterviewAnswer
+from backend.app.models.patient import Patient
+from backend.app.models.prescription import Prescription, PrescriptionItem, PrescriptionStatus
+from backend.app.models.summary import ClinicalSummary, SummaryRevision
+from backend.app.models.user import DoctorProfile, Specialty, User, UserRole
+from backend.app.rules.red_flags import evaluate_answers_for_red_flags
+from backend.app.schemas.consent import CONSENT_TEMPLATES
+from backend.app.services.demo_summary_generator import build_deterministic_demo_summary
 
 
-def normalize_text(value: str) -> str:
-    """Normalize names and medicine strings for consistent matching."""
-    return " ".join(value.strip().lower().split())
+SPECIALTIES_SEED = [
+    {"name": "General Medicine", "slug": "general-medicine", "description": "Adult primary outpatient evaluation for acute and chronic medical complaints."},
+    {"name": "Cardiology", "slug": "cardiology", "description": "Cardiovascular symptom evaluation, hypertension, and chest discomfort follow-up."},
+    {"name": "Orthopedics", "slug": "orthopedics", "description": "Musculoskeletal, joint mobility, and back pain outpatient consultations."},
+    {"name": "Pediatrics", "slug": "pediatrics", "description": "Outpatient consultation for children and adolescents."},
+    {"name": "Dermatology", "slug": "dermatology", "description": "Skin, hair, and nail outpatient consultations."},
+    {"name": "ENT (Ear, Nose & Throat)", "slug": "ent", "description": "Outpatient evaluation for ear, nasal, sinus, and throat complaints."},
+]
 
 
-def normalize_phone(phone: str | None) -> str | None:
-    """Strip non-digit characters from phone numbers for matching."""
-    if not phone:
-        return None
-    digits = "".join(ch for ch in phone if ch.isdigit())
-    return digits[-10:] if len(digits) >= 10 else digits or None
-
-
-def seed_reference_catalogs(db: Session) -> dict[str, Any]:
-    """Seed roles, departments, intake templates, allergen catalog, mappings, and settings."""
-    roles_by_name: dict[str, Role] = {}
-    for item in ROLES_SEED:
-        role = db.scalar(select(Role).where(Role.name == item["name"]))
-        if role is None:
-            role = Role(name=item["name"], description=item["description"])
-            db.add(role)
+def seed_catalogs(db: Session) -> dict[str, Specialty]:
+    """Seed safe non-PHI reference specialty catalog rows."""
+    Base.metadata.create_all(bind=engine)
+    catalog_map: dict[str, Specialty] = {}
+    for spec_data in SPECIALTIES_SEED:
+        spec = db.query(Specialty).filter(Specialty.slug == spec_data["slug"]).first()
+        if not spec:
+            spec = Specialty(
+                name=spec_data["name"],
+                slug=spec_data["slug"],
+                description=spec_data["description"],
+            )
+            db.add(spec)
             db.flush()
-        roles_by_name[role.name] = role
+        catalog_map[spec_data["slug"]] = spec
+    db.commit()
+    return catalog_map
 
-    departments_by_code: dict[str, Department] = {}
-    for item in DEPARTMENTS_SEED:
-        dept = db.scalar(select(Department).where(Department.code == item["code"]))
-        if dept is None:
-            dept = Department(**item)
-            db.add(dept)
-            db.flush()
-        departments_by_code[dept.code] = dept
 
-    for dept_code, tmpl_cfg in DEPARTMENT_TEMPLATES_SEED.items():
-        dept = departments_by_code[dept_code]
-        template = db.scalar(select(IntakeTemplate).where(IntakeTemplate.code == tmpl_cfg["code"]))
-        if template is None:
-            template = IntakeTemplate(
-                department_id=dept.id,
-                code=tmpl_cfg["code"],
-                name=tmpl_cfg["name"],
-                name_hi=tmpl_cfg["name_hi"],
-                is_active=True,
-            )
-            db.add(template)
-            db.flush()
+def seed_database(db: Session, *, catalogs_only: bool = False, allow_explicit_demo_seed: bool = False) -> None:
+    """Populate reference catalogs and (in dev/test or explicit CLI seed) synthetic demo records."""
+    specialties = seed_catalogs(db)
 
-        latest_ver = db.scalar(
-            select(IntakeTemplateVersion)
-            .where(IntakeTemplateVersion.template_id == template.id)
-            .order_by(IntakeTemplateVersion.version_number.desc())
-        )
-        expected_common_count = len(COMMON_HISTORY_QUESTIONS)
-        expected_dept_count = len(tmpl_cfg["specific_questions"])
-        needs_new_version = latest_ver is None or (
-            isinstance(latest_ver.schema_json, dict)
-            and (
-                len(latest_ver.schema_json.get("common_questions", [])) < expected_common_count
-                or len(latest_ver.schema_json.get("department_questions", [])) < expected_dept_count
-            )
-        )
-        if needs_new_version:
-            next_ver_num = (latest_ver.version_number + 1) if latest_ver else 1
-            schema_json = {
-                "department_code": dept_code,
-                "version": next_ver_num,
-                "common_questions": COMMON_HISTORY_QUESTIONS,
-                "department_questions": tmpl_cfg["specific_questions"],
-                "review_of_systems": REVIEW_OF_SYSTEMS_QUESTIONS,
-            }
-            db.add(
-                IntakeTemplateVersion(
-                    template_id=template.id,
-                    version_number=next_ver_num,
-                    schema_json=schema_json,
-                    is_published=True,
-                )
-            )
+    if catalogs_only or (settings.ENVIRONMENT == "production" and not allow_explicit_demo_seed):
+        print("Catalogs ensured (production/catalogs-only mode skips demo user creation).")
+        return
 
-    allergens_by_code: dict[str, AllergenCatalog] = {}
-    for item in ALLERGEN_CATALOG_SEED:
-        allergen = db.scalar(select(AllergenCatalog).where(AllergenCatalog.code == item["code"]))
-        if allergen is None:
-            allergen = AllergenCatalog(**item)
-            db.add(allergen)
-            db.flush()
-        allergens_by_code[allergen.code] = allergen
+    if db.query(User).count() > 0 or db.query(Patient).count() > 0:
+        print("Database already contains users or patients. Skipping demo seed.")
+        return
 
-    for item in MEDICINE_MAPPINGS_SEED:
-        norm_med = normalize_text(str(item["medicine_name"]))
-        existing_map = db.scalar(
-            select(MedicineIngredientMapping).where(
-                MedicineIngredientMapping.normalized_medicine_name == norm_med
-            )
-        )
-        if existing_map is None:
-            allergen_code = item["allergen_code"]
-            allergen_id = allergens_by_code[allergen_code].id if allergen_code else None
-            db.add(
-                MedicineIngredientMapping(
-                    medicine_name=str(item["medicine_name"]),
-                    normalized_medicine_name=norm_med,
-                    generic_ingredient=str(item["generic_ingredient"]),
-                    allergen_catalog_id=allergen_id,
-                    allergen_group=item["allergen_group"],
-                    notes=item["notes"],
-                )
-            )
+    demo_password = settings.SEED_DEMO_PASSWORD.strip()
+    generated_ephemeral = False
+    if not demo_password:
+        if settings.ENVIRONMENT == "production":
+            raise ValueError("SEED_DEMO_PASSWORD (8+ chars) must be explicitly set to seed synthetic demo accounts in production.")
+        demo_password = secrets.token_urlsafe(12)
+        generated_ephemeral = True
+    elif len(demo_password) < 8:
+        raise ValueError("SEED_DEMO_PASSWORD must be at least 8 characters.")
 
-    for setting_item in DEFAULT_APP_SETTINGS_SEED:
-        existing_setting = db.scalar(select(AppSetting).where(AppSetting.key == setting_item["key"]))
-        if existing_setting is None:
-            db.add(AppSetting(**setting_item))
+    pw_hash = hash_password(demo_password)
+    now = datetime.now(timezone.utc)
+    today = date.today()
 
+    print("Seeding synthetic 4-role academic demo dataset into MediCare Integrated...")
+
+    # 1. SuperAdmin & Reception Desk (Local evaluation only)
+    superadmin = User(
+        email="superadmin@medicare.demo",
+        password_hash=pw_hash,
+        full_name="Arjun Deshmukh (Demo SuperAdmin)",
+        role=UserRole.SUPERADMIN.value,
+        is_active=True,
+    )
+    reception = User(
+        email="reception@medicare.demo",
+        password_hash=pw_hash,
+        full_name="Neha Kapoor (Demo Receptionist)",
+        role=UserRole.RECEPTION.value,
+        is_active=True,
+    )
+    db.add_all([superadmin, reception])
     db.flush()
-    return {"roles": roles_by_name, "departments": departments_by_code, "allergens": allergens_by_code}
 
-
-def seed_synthetic_demo_data(
-    db: Session,
-    *,
-    demo_password: str | None = None,
-    staff_pin: str | None = None,
-) -> dict[str, Any]:
-    """Seed synthetic staff, kiosk devices, and synthetic patients ONLY for dev/testing."""
-    settings = get_settings()
-    if settings.APP_ENV == "production":
-        raise RuntimeError("Refusing to seed demo accounts or synthetic fixtures in production environment.")
-
-    refs = seed_reference_catalogs(db)
-    roles: dict[str, Role] = refs["roles"]
-    departments: dict[str, Department] = refs["departments"]
-    allergens: dict[str, AllergenCatalog] = refs["allergens"]
-
-    generated_creds: list[dict[str, str]] = []
-    chosen_pin = staff_pin or str(100000 + secrets.randbelow(900000))
-
-    staff_specs = [
-        ("admin.demo", "admin.demo@medicase.example", "Dr. Kavita Deshmukh (Demo Admin)", "admin", None),
-        ("reception.demo", "reception.demo@medicase.example", "Neha Gupta (Demo Reception)", "receptionist", None),
-        ("nurse.demo", "nurse.demo@medicase.example", "Suman Verma (Demo Triage Nurse)", "triage_nurse", None),
-        ("dr.genmed", "dr.genmed@medicase.example", "Dr. Aarav Sharma", "doctor", ("GEN_MED", "MD General Medicine", "OPD-101")),
-        ("dr.ent", "dr.ent@medicase.example", "Dr. Meera Nair", "doctor", ("ENT", "MS ENT", "OPD-104")),
-        ("dr.ortho", "dr.ortho@medicase.example", "Dr. Rohan Kulkarni", "doctor", ("ORTHO", "MS Orthopedics", "OPD-108")),
-        ("dr.derm", "dr.derm@medicase.example", "Dr. Priya Verma", "doctor", ("DERM", "MD Dermatology", "OPD-112")),
-        ("dr.peds", "dr.peds@medicase.example", "Dr. Kabir Sen", "doctor", ("PEDS", "MD Pediatrics", "OPD-115")),
-    ]
-
-    users_by_username: dict[str, User] = {}
-    doctors_by_dept: dict[str, DoctorProfile] = {}
-
-    for username, email, full_name, role_name, doc_meta in staff_specs:
-        user = db.scalar(select(User).where(User.username == username))
-        if user is None:
-            pw = demo_password or secrets.token_urlsafe(10)
-            user = User(
-                username=username,
-                email=email,
-                full_name=full_name,
-                password_hash=hash_secret(pw),
-                staff_pin_hash=hash_secret(chosen_pin),
-                role_id=roles[role_name].id,
-                is_active=True,
-            )
-            db.add(user)
-            db.flush()
-            generated_creds.append({"username": username, "role": role_name, "password": pw, "staff_pin": chosen_pin})
-        users_by_username[username] = user
-
-        if doc_meta is not None:
-            dept_code, qual, room = doc_meta
-            doc_profile = db.scalar(select(DoctorProfile).where(DoctorProfile.user_id == user.id))
-            if doc_profile is None:
-                doc_profile = DoctorProfile(
-                    user_id=user.id,
-                    department_id=departments[dept_code].id,
-                    registration_number=f"SYN-MCI-{1000 + user.id}",
-                    qualification=qual,
-                    consultation_room=room,
-                    slot_duration_minutes=15,
-                    is_available=True,
-                )
-                db.add(doc_profile)
-                db.flush()
-                for dow in range(0, 6):
-                    db.add(
-                        DoctorSchedule(
-                            doctor_id=doc_profile.id,
-                            day_of_week=dow,
-                            start_time=time(9, 0),
-                            end_time=time(13, 30),
-                            is_active=True,
-                        )
-                    )
-            doctors_by_dept[dept_code] = doc_profile
-
-    kiosk_specs = [
-        ("KIOSK-OPD-01", "Main OPD Lobby Kiosk 1", "Ground Floor Waiting Hall", None),
-        ("KIOSK-OPD-02", "General Medicine Corridor Kiosk", "First Floor OPD Wing", departments["GEN_MED"].id),
-    ]
-    kiosk_tokens: list[dict[str, str]] = []
-    for dev_code, name, loc, dept_id in kiosk_specs:
-        kiosk = db.scalar(select(KioskDevice).where(KioskDevice.device_code == dev_code))
-        if kiosk is None:
-            raw_token = secrets.token_urlsafe(24)
-            kiosk = KioskDevice(
-                device_code=dev_code,
-                name=name,
-                location=loc,
-                department_id=dept_id,
-                device_token_hash=hash_secret(raw_token),
-                is_active=True,
-            )
-            db.add(kiosk)
-            kiosk_tokens.append({"device_code": dev_code, "device_token": raw_token})
-
-    synthetic_patients_specs = [
+    # 2. Doctors (3 approved + 1 pending SuperAdmin review)
+    doctors_seed = [
         {
-            "uhid": "MC-SYN-2026-0001",
-            "full_name": "Ramesh Kumar (Synthetic)",
-            "date_of_birth": date(1972, 5, 14),
-            "age_years": 54,
-            "sex": "male",
-            "phone": "9000000101",
-            "address": "Sector 4 Synthetic Colony, Demo City",
-            "preferred_language": "hi",
-            "emergency_contact_name": "Kamla Devi (Synthetic)",
-            "emergency_contact_phone": "9000000201",
-            "allergy": ("ALLERGEN_PENICILLIN", "Penicillin", "Skin rash and itching", "moderate"),
+            "email": "dr.sharma@medicare.demo",
+            "name": "Dr. Ananya Sharma (Demo)",
+            "slug": "general-medicine",
+            "qual": "MBBS, MD (General Medicine)",
+            "lic": "DEMO-MCI-10041",
+            "exp": 11,
+            "fees": 500.0,
+            "room": "OPD-101",
+            "approved": True,
         },
         {
-            "uhid": "MC-SYN-2026-0002",
-            "full_name": "Sunita Devi (Synthetic)",
-            "date_of_birth": date(1984, 9, 22),
-            "age_years": 42,
-            "sex": "female",
-            "phone": "9000000102",
-            "address": "Lane 8 Synthetic Nagar, Demo City",
-            "preferred_language": "hi",
-            "emergency_contact_name": "Rajesh Prasad (Synthetic)",
-            "emergency_contact_phone": "9000000202",
-            "allergy": ("ALLERGEN_SULFA", "Sulfa drugs", "Hives reported by patient", "moderate"),
+            "email": "dr.mehta@medicare.demo",
+            "name": "Dr. Vikram Mehta (Demo)",
+            "slug": "cardiology",
+            "qual": "MBBS, MD, DM (Cardiology)",
+            "lic": "DEMO-MCI-10082",
+            "exp": 15,
+            "fees": 800.0,
+            "room": "OPD-204",
+            "approved": True,
         },
         {
-            "uhid": "MC-SYN-2026-0003",
-            "full_name": "Ananya Rao (Synthetic)",
-            "date_of_birth": date(1998, 2, 10),
-            "age_years": 28,
-            "sex": "female",
-            "phone": "9000000103",
-            "address": "Block C Synthetic Enclave, Demo City",
-            "preferred_language": "en",
-            "emergency_contact_name": "Vikram Rao (Synthetic)",
-            "emergency_contact_phone": "9000000203",
-            "allergy": ("ALLERGEN_NSAID", "Ibuprofen / NSAIDs", "Gastric distress and facial swelling", "severe"),
+            "email": "dr.rao@medicare.demo",
+            "name": "Dr. Kavita Rao (Demo)",
+            "slug": "orthopedics",
+            "qual": "MBBS, MS (Orthopedics)",
+            "lic": "DEMO-MCI-10119",
+            "exp": 9,
+            "fees": 600.0,
+            "room": "OPD-108",
+            "approved": True,
         },
         {
-            "uhid": "MC-SYN-2026-0004",
-            "full_name": "Vivaan Joshi (Synthetic)",
-            "date_of_birth": date(2019, 11, 3),
-            "age_years": 7,
-            "sex": "male",
-            "phone": "9000000104",
-            "address": "Park Road Synthetic Apartments, Demo City",
-            "preferred_language": "en",
-            "emergency_contact_name": "Kavita Joshi (Synthetic)",
-            "emergency_contact_phone": "9000000204",
-            "allergy": None,
+            "email": "dr.pending@medicare.demo",
+            "name": "Dr. Rohan Verma (Pending Demo)",
+            "slug": "ent",
+            "qual": "MBBS, MS (ENT)",
+            "lic": "DEMO-MCI-10999",
+            "exp": 4,
+            "fees": 450.0,
+            "room": "OPD-112",
+            "approved": False,
         },
     ]
 
-    seeded_patients: dict[str, Patient] = {}
-    reception_user = users_by_username["reception.demo"]
-    nurse_user = users_by_username["nurse.demo"]
-
-    for p_spec in synthetic_patients_specs:
-        patient = db.scalar(select(Patient).where(Patient.uhid == p_spec["uhid"]))
-        if patient is None:
-            allergy_info = p_spec["allergy"]
-            patient = Patient(
-                uhid=p_spec["uhid"],
-                full_name=p_spec["full_name"],
-                normalized_name=normalize_text(p_spec["full_name"]),
-                date_of_birth=p_spec["date_of_birth"],
-                age_years=p_spec["age_years"],
-                sex=p_spec["sex"],
-                phone=p_spec["phone"],
-                normalized_phone=normalize_phone(p_spec["phone"]),
-                address=p_spec["address"],
-                preferred_language=p_spec["preferred_language"],
-                emergency_contact_name=p_spec["emergency_contact_name"],
-                emergency_contact_phone=p_spec["emergency_contact_phone"],
-                is_synthetic=True,
-                created_by_user_id=reception_user.id,
-            )
-            db.add(patient)
-            db.flush()
-
-            if allergy_info is not None:
-                a_code, a_name, reaction, sev = allergy_info
-                db.add(
-                    Allergy(
-                        patient_id=patient.id,
-                        allergen_catalog_id=allergens[a_code].id,
-                        allergen_name=a_name,
-                        reaction=reaction,
-                        severity=sev,
-                        source="patient_reported",
-                        is_active=True,
-                        recorded_by_user_id=reception_user.id,
-                    )
-                )
-        seeded_patients[patient.uhid] = patient
-
-    # Seed one historical completed encounter for Ramesh Kumar (Synthetic) to support follow-up comparison demos.
-    hist_enc_code = "ENC-SYN-HIST-0001"
-    if db.scalar(select(Encounter).where(Encounter.encounter_code == hist_enc_code)) is None:
-        past_date = date.today() - timedelta(days=14)
-        past_ts = datetime.now(timezone.utc) - timedelta(days=14)
-        gen_med = departments["GEN_MED"]
-        seq = db.scalar(
-            select(OpdTokenSequence).where(
-                OpdTokenSequence.department_id == gen_med.id,
-                OpdTokenSequence.service_date == past_date,
-            )
+    approved_doctors: list[DoctorProfile] = []
+    for d in doctors_seed:
+        doc_user = User(
+            email=d["email"],
+            password_hash=pw_hash,
+            full_name=d["name"],
+            role=UserRole.DOCTOR.value,
+            is_active=True,
         )
-        if seq is None:
-            seq = OpdTokenSequence(department_id=gen_med.id, service_date=past_date, last_token_number=1)
-            db.add(seq)
-            db.flush()
-
-        hist_enc = Encounter(
-            encounter_code=hist_enc_code,
-            patient_id=seeded_patients["MC-SYN-2026-0001"].id,
-            department_id=gen_med.id,
-            doctor_id=doctors_by_dept["GEN_MED"].id,
-            encounter_type="walk_in",
-            service_date=past_date,
-            token_number=1,
-            token_display="GM-001",
-            status="completed",
-            selected_language="hi",
-            intake_started_at=past_ts,
-            intake_completed_at=past_ts + timedelta(minutes=6),
-            called_at=past_ts + timedelta(minutes=20),
-            completed_at=past_ts + timedelta(minutes=35),
-            created_by_user_id=reception_user.id,
-        )
-        db.add(hist_enc)
+        db.add(doc_user)
         db.flush()
 
-        db.add(
-            EncounterVital(
-                encounter_id=hist_enc.id,
-                systolic_bp=148,
-                diastolic_bp=92,
-                pulse_bpm=92,
-                respiratory_rate=18,
-                temperature_c=37.4,
-                spo2_percent=97,
-                height_cm=169.0,
-                weight_kg=74.5,
-                nurse_observations="Synthetic historical baseline visit for follow-up vital comparison.",
-                source="staff_triage",
-                measured_at=past_ts + timedelta(minutes=12),
-                recorded_by_user_id=nurse_user.id,
-            )
+        doc_profile = DoctorProfile(
+            user_id=doc_user.id,
+            specialty_id=specialties[d["slug"]].id,
+            qualification=d["qual"],
+            license_number=d["lic"],
+            experience_years=d["exp"],
+            fees=d["fees"],
+            room_number=d["room"],
+            bio="Synthetic clinician profile for educational prototype workflow evaluation.",
+            is_approved=d["approved"],
+            approved_at=now if d["approved"] else None,
         )
-        db.add(
-            EncounterStatusHistory(
-                encounter_id=hist_enc.id,
-                from_status=None,
-                to_status="completed",
-                to_department_id=gen_med.id,
-                action="seed_historical_encounter",
-                notes="Synthetic prior encounter for follow-up comparison demonstration.",
-                actor_user_id=reception_user.id,
-                created_at=past_ts,
-            )
+        db.add(doc_profile)
+        db.flush()
+
+        if d["approved"]:
+            approved_doctors.append(doc_profile)
+            # Weekly morning + afternoon availability slots (Mon-Sun for uninterrupted local demo)
+            for dow in range(7):
+                db.add(AvailabilityRule(
+                    doctor_id=doc_profile.id,
+                    day_of_week=dow,
+                    start_time=time(9, 0),
+                    end_time=time(13, 0),
+                    slot_duration_mins=15,
+                    is_active=True,
+                ))
+                db.add(AvailabilityRule(
+                    doctor_id=doc_profile.id,
+                    day_of_week=dow,
+                    start_time=time(14, 0),
+                    end_time=time(17, 30),
+                    slot_duration_mins=15,
+                    is_active=True,
+                ))
+    db.flush()
+
+    # 3. 10 Synthetic Patients + Appointments + Encounters + Summaries + Prescriptions
+    seed_patients_data = [
+        {
+            "ref": "SYN-P-1001", "email": "patient1@medicare.demo", "name": "Rajesh Kumar Sharma (Synthetic)",
+            "age": 48, "gender": "Male", "lang": "hi", "phone": "98765-01001", "em_name": "Kavita Sharma", "em_phone": "98765-01002",
+            "scenario": "viral_fever", "has_doc": True, "doc_type": "lab_report",
+            "doc_text": "CBC Report: Hemoglobin 13.8 g/dL, TLC 11,200 /cu.mm (Mild leukocytosis), Platelets 2.2 Lakh/cu.mm.",
+            "emergency": False, "doc_idx": 0, "appt_status": AppointmentStatus.COMPLETED.value, "has_rx": True, "rx_issued": True,
+        },
+        {
+            "ref": "SYN-P-1002", "email": "patient2@medicare.demo", "name": "Priya Elizabeth Nair (Synthetic)",
+            "age": 34, "gender": "Female", "lang": "en", "phone": "98765-01003", "em_name": "Rohan Nair", "em_phone": "98765-01004",
+            "scenario": "chest_pain_emergency", "has_doc": False,
+            "emergency": True, "emergency_kw": "chest pain with breathing difficulty and sweating",
+            "doc_idx": 1, "appt_status": AppointmentStatus.CONFIRMED.value,
+        },
+        {
+            "ref": "SYN-P-1003", "email": "patient3@medicare.demo", "name": "Sunita Devi (Synthetic)",
+            "age": 62, "gender": "Female", "lang": "hi", "phone": "98765-01005", "em_name": "Manoj Kumar", "em_phone": "98765-01006",
+            "scenario": "knee_osteoarthritis", "has_doc": True, "doc_type": "prescription",
+            "doc_text": "Rx: Tab Paracetamol 650mg SOS, Tab Calcium Carbonate 500mg + Vitamin D3 OD, Topical Diclofenac Gel BD.",
+            "emergency": False, "doc_idx": 2, "appt_status": AppointmentStatus.COMPLETED.value, "has_rx": True, "rx_issued": False,
+        },
+        {
+            "ref": "SYN-P-1004", "email": "patient4@medicare.demo", "name": "Amit Vikram Patel (Synthetic)",
+            "age": 45, "gender": "Male", "lang": "en", "phone": "98765-01007", "em_name": "Bhavna Patel", "em_phone": "98765-01008",
+            "scenario": "stroke_symptoms_emergency", "has_doc": False,
+            "emergency": True, "emergency_kw": "facial drooping and sudden weakness with slurred speech",
+            "doc_idx": 0, "appt_status": AppointmentStatus.CONFIRMED.value,
+        },
+        {
+            "ref": "SYN-P-1005", "email": "patient5@medicare.demo", "name": "Mohammed Farooq Khan (Synthetic)",
+            "age": 56, "gender": "Male", "lang": "en", "phone": "98765-01009", "em_name": "Zainab Khan", "em_phone": "98765-01010",
+            "scenario": "diabetes_hypertension", "has_doc": True, "doc_type": "lab_report",
+            "doc_text": "HbA1c: 7.9%. Fasting Blood Glucose: 142 mg/dL. Serum Creatinine: 1.0 mg/dL.",
+            "emergency": False, "status_reviewed": True, "doc_idx": 0, "appt_status": AppointmentStatus.IN_CONSULTATION.value,
+        },
+        {
+            "ref": "SYN-P-1006", "email": "patient6@medicare.demo", "name": "Ananya Sen (Synthetic)",
+            "age": 28, "gender": "Female", "lang": "en", "phone": "98765-01011", "em_name": "Sourav Sen", "em_phone": "98765-01012",
+            "scenario": "abdominal_acidity", "has_doc": False, "emergency": False, "in_progress": True,
+            "doc_idx": 0, "appt_status": AppointmentStatus.CONFIRMED.value,
+        },
+        {
+            "ref": "SYN-P-1007", "email": "patient7@medicare.demo", "name": "Ramesh Chandra Verma (Synthetic)",
+            "age": 68, "gender": "Male", "lang": "hi", "phone": "98765-01013", "em_name": "Suresh Verma", "em_phone": "98765-01014",
+            "scenario": "chronic_cough_copd", "has_doc": True, "doc_type": "discharge_summary",
+            "doc_text": "Discharge Summary: Treated for COPD exacerbation. Discharged on Inhaler Formoterol+Budesonide 2 puffs BD.",
+            "emergency": False, "doc_idx": 1, "appt_status": AppointmentStatus.CONFIRMED.value,
+        },
+        {
+            "ref": "SYN-P-1008", "email": "patient8@medicare.demo", "name": "Meena Kumari (Synthetic)",
+            "age": 40, "gender": "Female", "lang": "hi", "phone": "98765-01015", "em_name": "Rakesh Meena", "em_phone": "98765-01016",
+            "scenario": "fatigue_anemia", "has_doc": False, "emergency": False,
+            "doc_idx": 2, "appt_status": AppointmentStatus.CONFIRMED.value,
+        },
+        {
+            "ref": "SYN-P-1009", "email": "patient9@medicare.demo", "name": "Vikramaditya Singh (Synthetic)",
+            "age": 52, "gender": "Male", "lang": "en", "phone": "98765-01017", "em_name": "Geeta Singh", "em_phone": "98765-01018",
+            "scenario": "hypertension_missing_meds", "has_doc": False, "emergency": False,
+            "doc_idx": 1, "appt_status": AppointmentStatus.CONFIRMED.value,
+        },
+        {
+            "ref": "SYN-P-1010", "email": "patient10@medicare.demo", "name": "Deepa Joshi (Synthetic)",
+            "age": 36, "gender": "Female", "lang": "hi", "phone": "98765-01019", "em_name": "Alok Joshi", "em_phone": "98765-01020",
+            "scenario": "hemoptysis_emergency", "has_doc": False,
+            "emergency": True, "emergency_kw": "coughing blood with severe chest tightness",
+            "doc_idx": 0, "appt_status": AppointmentStatus.CONFIRMED.value,
+        },
+    ]
+
+    for idx, p_data in enumerate(seed_patients_data):
+        patient_user = User(
+            email=p_data["email"],
+            password_hash=pw_hash,
+            full_name=p_data["name"],
+            role=UserRole.PATIENT.value,
+            is_active=True,
         )
+        db.add(patient_user)
+        db.flush()
+
+        patient = Patient(
+            user_id=patient_user.id,
+            patient_ref=p_data["ref"],
+            full_name=p_data["name"],
+            age=p_data["age"],
+            gender=p_data["gender"],
+            preferred_language=p_data["lang"],
+            blood_group=["B+", "O+", "A+", "AB+"][idx % 4],
+            contact_phone=p_data["phone"],
+            emergency_contact_name=p_data["em_name"],
+            emergency_contact_phone=p_data["em_phone"],
+            is_synthetic=True,
+            created_at=now - timedelta(days=10 - idx, hours=3),
+        )
+        db.add(patient)
+        db.flush()
+
+        doc_profile = approved_doctors[p_data["doc_idx"]]
+        if idx < 8:
+            slot_dt = datetime.combine(today, time(9, 0)) + timedelta(minutes=idx * 30)
+        else:
+            slot_dt = datetime.combine(today, time(14, 0)) + timedelta(minutes=(idx - 8) * 30)
+        slot_start = slot_dt.time()
+        slot_end = (slot_dt + timedelta(minutes=30)).time()
+        appt_date = today - timedelta(days=max(0, 4 - idx)) if p_data["appt_status"] == AppointmentStatus.COMPLETED.value else today
+        enc_status = "in_progress" if p_data.get("in_progress") else "completed"
+
+        appointment = Appointment(
+            appointment_ref=f"APT-2026-00{idx + 1:02d}",
+            patient_id=patient.id,
+            doctor_id=doc_profile.id,
+            booked_by_user_id=reception.id if idx % 2 == 0 else patient_user.id,
+            booking_channel=BookingChannel.RECEPTION.value if idx % 2 == 0 else BookingChannel.ONLINE.value,
+            date=appt_date,
+            start_time=slot_start,
+            end_time=slot_end,
+            status=p_data["appt_status"],
+            intake_status=IntakeStatus.IN_PROGRESS.value if enc_status == "in_progress" else IntakeStatus.SUMMARY_READY.value,
+            token_number=f"OPD-{idx + 1:03d}",
+            reason=p_data["scenario"].replace("_", " ").title(),
+        )
+        db.add(appointment)
+        db.flush()
+
+        consent_text = CONSENT_TEMPLATES[p_data["lang"]]["intake_and_history"]
+        consent = Consent(
+            patient_id=patient.id,
+            consent_type="intake_and_history",
+            status="granted",
+            language=p_data["lang"],
+            consent_text=consent_text,
+            created_at=patient.created_at,
+        )
+        db.add(consent)
+        db.flush()
+
+        duration_s = 480 + idx * 45
+        encounter = Encounter(
+            encounter_ref=f"ENC-2026-00{idx + 1:02d}",
+            patient_id=patient.id,
+            appointment_id=appointment.id,
+            intake_channel="kiosk_machine" if idx % 2 == 0 else "online",
+            language=p_data["lang"],
+            status=enc_status,
+            has_red_flags=p_data.get("emergency", False),
+            started_at=patient.created_at,
+            completed_at=(patient.created_at + timedelta(seconds=duration_s)) if enc_status == "completed" else None,
+            duration_seconds=duration_s if enc_status == "completed" else None,
+        )
+        db.add(encounter)
+        db.flush()
+
+        if p_data.get("emergency"):
+            answers_list = [
+                {"section": "chief_complaint", "question_id": "cc_main", "en": "Primary problem", "hi": "मुख्य समस्या", "val": p_data["emergency_kw"]},
+                {"section": "chief_complaint", "question_id": "cc_duration", "en": "Duration", "hi": "अवधि", "val": "Less than 24 hours (Sudden/Acute)"},
+                {"section": "chief_complaint", "question_id": "cc_severity", "en": "Severity", "hi": "गंभीरता", "val": "9"},
+                {"section": "past_medical", "question_id": "pmh_conditions", "en": "Past conditions", "hi": "पिछली बीमारियां", "val": "Hypertension (High Blood Pressure)"},
+                {"section": "medications_and_allergies", "question_id": "med_current", "en": "Medications", "hi": "वर्तमान दवाएं", "val": "Telmisartan 40mg daily"},
+                {"section": "medications_and_allergies", "question_id": "allergy_known", "en": "Allergies", "hi": "एलर्जी", "val": "No known allergies"},
+            ]
+        elif p_data["scenario"] == "viral_fever":
+            answers_list = [
+                {"section": "chief_complaint", "question_id": "cc_main", "en": "Primary problem", "hi": "मुख्य समस्या", "val": "Fever & Chills (बुखार और ठंड लगना)"},
+                {"section": "chief_complaint", "question_id": "cc_location", "en": "Location", "hi": "स्थान", "val": "Generalized body ache and frontal headache"},
+                {"section": "chief_complaint", "question_id": "cc_duration", "en": "Duration", "hi": "अवधि", "val": "4 to 7 days"},
+                {"section": "chief_complaint", "question_id": "cc_severity", "en": "Severity", "hi": "गंभीरता", "val": "6"},
+                {"section": "medications_and_allergies", "question_id": "med_current", "en": "Medications", "hi": "वर्तमान दवाएं", "val": "Paracetamol 650mg SOS"},
+                {"section": "medications_and_allergies", "question_id": "allergy_known", "en": "Allergies", "hi": "एलर्जी", "val": "No known allergies"},
+            ]
+        else:
+            answers_list = [
+                {"section": "chief_complaint", "question_id": "cc_main", "en": "Primary problem", "hi": "मुख्य समस्या", "val": "Stomach / Abdominal Pain"},
+                {"section": "chief_complaint", "question_id": "cc_duration", "en": "Duration", "hi": "अवधि", "val": "1 to 3 days"},
+                {"section": "chief_complaint", "question_id": "cc_severity", "en": "Severity", "hi": "गंभीरता", "val": "5"},
+                {"section": "past_medical", "question_id": "pmh_conditions", "en": "Past conditions", "hi": "पिछली बीमारियां", "val": "Diabetes Mellitus"},
+                {"section": "medications_and_allergies", "question_id": "med_current", "en": "Medications", "hi": "वर्तमान दवाएं", "val": "Metformin 500mg BD"},
+                {"section": "medications_and_allergies", "question_id": "allergy_known", "en": "Allergies", "hi": "एलर्जी", "val": "Penicillin / Antibiotic allergy"},
+            ]
+
+        for a in answers_list:
+            db.add(InterviewAnswer(
+                encounter_id=encounter.id,
+                section=a["section"],
+                question_id=a["question_id"],
+                question_text_en=a["en"],
+                question_text_hi=a["hi"],
+                answer_value=a["val"],
+                input_method="touch_choice",
+            ))
+        db.flush()
+
+        red_flag_eval = evaluate_answers_for_red_flags([
+            {"question_id": a["question_id"], "answer_value": a["val"], "section": a["section"]}
+            for a in answers_list
+        ])
+        if red_flag_eval.has_red_flags:
+            encounter.has_red_flags = True
+            encounter.red_flag_details = json.dumps([alert.model_dump() for alert in red_flag_eval.alerts])
+            db.flush()
+
+        doc_extractions = []
+        if p_data.get("has_doc"):
+            doc = MedicalDocument(
+                encounter_id=encounter.id,
+                patient_id=patient.id,
+                original_filename=f"synthetic_{p_data['doc_type']}_{patient.patient_ref}.pdf",
+                storage_filename=f"seed_{p_data['ref']}.pdf",
+                file_type="application/pdf",
+                file_size_bytes=104200,
+                doc_type=p_data["doc_type"],
+                ocr_status="completed",
+                upload_timestamp=patient.created_at + timedelta(minutes=5),
+            )
+            db.add(doc)
+            db.flush()
+
+            ext = DocumentExtraction(
+                document_id=doc.id,
+                raw_extracted_text=p_data["doc_text"],
+                edited_text=p_data["doc_text"],
+                confidence=92.5,
+                is_manually_edited=False,
+                edited_by="system",
+            )
+            db.add(ext)
+            db.flush()
+            doc_extractions.append({
+                "filename": doc.original_filename,
+                "doc_type": doc.doc_type,
+                "raw_text": ext.raw_extracted_text,
+                "edited_text": ext.edited_text,
+            })
+
+        if enc_status == "completed":
+            summary_schema = build_deterministic_demo_summary(
+                patient_ref=patient.patient_ref,
+                encounter_ref=encounter.encounter_ref,
+                patient_age=patient.age,
+                patient_gender=patient.gender,
+                answers=[{"question_id": a["question_id"], "answer_value": a["val"], "section": a["section"]} for a in answers_list],
+                documents_extractions=doc_extractions,
+                red_flags=[alert.model_dump() for alert in red_flag_eval.alerts],
+            )
+            is_reviewed = p_data.get("status_reviewed", False)
+            if is_reviewed:
+                summary_schema.summary_status = "Reviewed"
+            summary_json = summary_schema.model_dump_json()
+
+            summary = ClinicalSummary(
+                encounter_id=encounter.id,
+                patient_ref=patient.patient_ref,
+                encounter_ref=encounter.encounter_ref,
+                status="reviewed" if is_reviewed else "draft",
+                generation_source="deterministic_demo_fallback",
+                structured_data=summary_json,
+                clinician_notes="Checked and verified during demo consultation." if is_reviewed else None,
+                reviewed_by=doc_profile.user.full_name if is_reviewed else None,
+                reviewed_at=(encounter.completed_at + timedelta(minutes=20)) if is_reviewed else None,
+                created_at=encounter.completed_at or now,
+            )
+            db.add(summary)
+            db.flush()
+
+            db.add(SummaryRevision(
+                summary_id=summary.id,
+                revision_number=1,
+                previous_status="none",
+                new_status="reviewed" if is_reviewed else "draft",
+                change_summary="Initial synthetic demonstration intake summary",
+                snapshot_data=summary_json,
+                edited_by="system",
+                created_at=summary.created_at,
+            ))
+
+        if p_data.get("has_rx"):
+            is_issued = p_data.get("rx_issued", False)
+            rx = Prescription(
+                appointment_id=appointment.id,
+                doctor_id=doc_profile.id,
+                patient_id=patient.id,
+                prescription_number=f"RX-2026-{idx + 1:06d}",
+                status=PrescriptionStatus.ISSUED.value if is_issued else PrescriptionStatus.DRAFT.value,
+                diagnosis="Acute viral febrile syndrome (Synthetic Demo)" if idx == 0 else "Bilateral knee osteoarthritis (Synthetic Demo)",
+                notes="Maintain oral hydration and rest. Return immediately if red-flag symptoms occur.",
+                follow_up_date=today + timedelta(days=5),
+                issued_at=now if is_issued else None,
+            )
+            db.add(rx)
+            db.flush()
+            db.add(PrescriptionItem(
+                prescription_id=rx.id,
+                medicine_name="Tab Paracetamol 650mg",
+                dosage="1 tablet",
+                frequency="SOS for fever > 100°F (max 3/day)",
+                duration="3 days",
+                instructions="Take after light meal with water",
+            ))
+
+        db.add(AuditEvent(
+            user_id=patient_user.id,
+            encounter_id=encounter.id,
+            patient_id=patient.id,
+            event_type="encounter_completed" if enc_status == "completed" else "encounter_started",
+            actor="patient",
+            description=f"Synthetic patient intake {enc_status} for {patient.patient_ref}",
+            timestamp=encounter.started_at,
+        ))
 
     db.commit()
-    return {
-        "generated_staff_credentials": generated_creds,
-        "generated_kiosk_tokens": kiosk_tokens,
-        "synthetic_patients_count": len(seeded_patients),
-    }
-
-
-def main() -> None:
-    """CLI entrypoint for seeding catalogs and optional development demo data."""
-    parser = argparse.ArgumentParser(description="Seed MediCase catalogs and synthetic demo data.")
-    parser.add_argument(
-        "--catalogs-only",
-        action="store_true",
-        help="Seed only reference catalogs (safe for all environments; creates no user accounts).",
-    )
-    parser.add_argument(
-        "--demo-password",
-        default=os.environ.get("SEED_DEMO_PASSWORD"),
-        help="Optional local-dev password for newly seeded demo staff accounts.",
-    )
-    args = parser.parse_args()
-
-    with SessionLocal() as db:
-        if args.catalogs_only:
-            seed_reference_catalogs(db)
-            db.commit()
-            print("Reference catalogs seeded successfully (no accounts or synthetic patients created).")
-        else:
-            result = seed_synthetic_demo_data(db, demo_password=args.demo_password)
-            print("Reference catalogs and synthetic academic demo data seeded successfully.")
-            if result["generated_staff_credentials"]:
-                print("\nGenerated local-dev demo staff credentials (printed once, not stored in plaintext):")
-                for cred in result["generated_staff_credentials"]:
-                    print(
-                        f"  role={cred['role']:<13} username={cred['username']:<16} "
-                        f"password={cred['password']}  staff_pin={cred['staff_pin']}"
-                    )
-            if result["generated_kiosk_tokens"]:
-                print("\nGenerated local-dev kiosk device tokens (printed once):")
-                for k in result["generated_kiosk_tokens"]:
-                    print(f"  device={k['device_code']} token={k['device_token']}")
+    print("Synthetic 4-role seed dataset populated successfully.")
+    if generated_ephemeral:
+        print(f"Local-dev ephemeral demo password for seeded demo accounts: {demo_password}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Seed MediCare Integrated database.")
+    parser.add_argument("--catalogs-only", action="store_true", help="Seed specialties catalog only (no demo users).")
+    parser.add_argument(
+        "--seed-demo",
+        action="store_true",
+        help="Explicitly populate synthetic evaluation accounts using SEED_DEMO_PASSWORD env var.",
+    )
+    args = parser.parse_args()
+
+    db = SessionLocal()
+    try:
+        seed_database(
+            db,
+            catalogs_only=args.catalogs_only,
+            allow_explicit_demo_seed=args.seed_demo,
+        )
+    finally:
+        db.close()

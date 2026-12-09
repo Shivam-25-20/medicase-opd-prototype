@@ -1,45 +1,31 @@
-"""Shared API response envelopes and common schema primitives."""
-
-from datetime import datetime
-from typing import Generic, TypeVar
-
-from pydantic import BaseModel, ConfigDict
-
+from typing import Generic, TypeVar, Optional, List, Any
+from pydantic import BaseModel, Field
 
 T = TypeVar("T")
 
 
-class ORMBaseSchema(BaseModel):
-    """Base schema configured for SQLAlchemy ORM serialization."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-
-class MetaInfo(BaseModel):
-    """Consistent metadata block returned with API responses."""
-
-    timestamp: datetime
-    academic_prototype: bool = True
-
-
-class ApiResponse(BaseModel, Generic[T]):
-    """Consistent success response wrapper."""
-
+class APIResponse(BaseModel, Generic[T]):
     success: bool = True
-    message: str = "OK"
-    data: T
-    meta: MetaInfo
+    message: str = "Operation completed successfully"
+    data: Optional[T] = None
+    errors: Optional[List[str]] = None
 
 
-class ErrorDetail(BaseModel):
-    """Structured error response body."""
+class PaginatedResponse(BaseModel, Generic[T]):
+    items: List[T]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
 
-    code: str
-    message: str
 
+class HealthStatus(BaseModel):
+    status: str = "healthy"
+    version: str = "2.0.0"
+    environment: str
+    database: str
+    database_engine: str = "SQLite (FK Enforced)"
+    gemini_service_configured: bool
+    gemini_model: str
+    timestamp: str
 
-class ApiErrorResponse(BaseModel):
-    """Consistent error envelope avoiding sensitive internal trace leaks."""
-
-    success: bool = False
-    error: ErrorDetail

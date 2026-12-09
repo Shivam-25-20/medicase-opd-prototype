@@ -1,166 +1,330 @@
-"""FastAPI dependencies for authentication, RBAC enforcement, CSRF checks, and kiosk tokens."""
-
 from dataclasses import dataclass
-from datetime import datetime, timezone
-import hmac
-from typing import Callable, Literal
-
+from typing import Iterable, Optional
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session, joinedload
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.orm import Session
 
-from app.core.config import Settings, get_settings
-from app.core.security import decode_jwt_token
-from app.db.session import get_db
-from app.models.auth import User, UserSession
+from backend.app.core.security import decode_token
+from backend.app.db.database import get_db
+from backend.app.models.encounter import Encounter
+from backend.app.models.user import DoctorProfile, User, UserRole
 
-
-ACCESS_COOKIE_NAME = "medicase_access_token"
-REFRESH_COOKIE_NAME = "medicase_refresh_token"
-STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
-@dataclass(frozen=True)
-class CurrentActor:
-    """Authenticated principal resolved from JWT access token or encounter-scoped kiosk token."""
-
-    user: User | None
-    role: str
-    session_id: int | None = None
-    encounter_id: int | None = None
-    patient_id: int | None = None
-    kiosk_device_id: int | None = None
-    auth_via: Literal["bearer", "cookie", "patient_kiosk"] = "bearer"
+@dataclass
+class KioskSessionContext:
+    appointment_id: int
+    patient_id: int
+    encounter_id: int
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract client IP address safely."""
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
-def validate_csrf_double_submit(request: Request, settings: Settings) -> None:
-    """Require matching X-CSRF-Token header and CSRF cookie on cookie-authenticated mutations."""
-    cookie_csrf = request.cookies.get(settings.CSRF_COOKIE_NAME)
-    header_csrf = request.headers.get("X-CSRF-Token")
-    if not cookie_csrf or not header_csrf or not hmac.compare_digest(cookie_csrf, header_csrf):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="CSRF validation failed.",
-        )
-
-
-def _as_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
-def get_current_actor(
-    request: Request,
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
-) -> CurrentActor:
-    """Resolve and validate the authenticated user or patient kiosk token."""
-    auth_header = request.headers.get("Authorization", "")
-    raw_token: str | None = None
-    auth_via: Literal["bearer", "cookie", "patient_kiosk"] = "bearer"
-
-    if auth_header.startswith("Bearer "):
-        raw_token = auth_header[7:].strip()
-        auth_via = "bearer"
-    elif ACCESS_COOKIE_NAME in request.cookies:
-        raw_token = request.cookies.get(ACCESS_COOKIE_NAME)
-        auth_via = "cookie"
-
-    if not raw_token:
+) -> User:
+    if not credentials or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required.",
         )
 
-    if auth_via == "cookie" and request.method.upper() in STATE_CHANGING_METHODS:
-        validate_csrf_double_submit(request, settings)
-
-    payload = decode_jwt_token(raw_token, settings.SECRET_KEY)
-    if payload is None:
+    claims = decode_token(credentials.credentials)
+    if claims.get("token_type") != "access":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired credentials.",
+            detail="Invalid portal access token.",
         )
-
-    token_type = payload.get("type")
-    if token_type == "patient_kiosk":
-        encounter_id = payload.get("encounter_id")
-        patient_id = payload.get("patient_id")
-        if not isinstance(encounter_id, int) or not isinstance(patient_id, int):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid kiosk session.")
-        return CurrentActor(
-            user=None,
-            role="patient",
-            encounter_id=encounter_id,
-            patient_id=patient_id,
-            kiosk_device_id=payload.get("kiosk_device_id"),
-            auth_via="patient_kiosk",
-        )
-
-    if token_type != "access":
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type.")
 
     try:
-        user_id = int(payload["sub"])
-        session_id = int(payload["sid"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed credentials.") from exc
-
-    user = db.scalar(
-        select(User).options(joinedload(User.role)).where(User.id == user_id, User.is_active.is_(True))
-    )
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account is inactive or unavailable.")
-
-    session_row = db.scalar(
-        select(UserSession).where(
-            UserSession.id == session_id,
-            UserSession.user_id == user.id,
+        user_id = int(claims["sub"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Malformed token subject.",
         )
-    )
-    now = datetime.now(timezone.utc)
-    if session_row is None or session_row.revoked_at is not None or _as_utc(session_row.expires_at) <= now:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has expired or been revoked.")
 
-    return CurrentActor(
-        user=user,
-        role=user.role.name,
-        session_id=session_row.id,
-        auth_via=auth_via,
-    )
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account no longer exists.",
+        )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your account has been blocked by the SuperAdmin.",
+        )
+    return user
 
 
-def require_roles(*allowed_roles: str) -> Callable[[CurrentActor], CurrentActor]:
-    """Dependency factory enforcing backend role-based access control."""
+def require_roles(allowed_roles: Iterable[str]):
+    allowed = set(allowed_roles)
 
-    def _checker(actor: CurrentActor = Depends(get_current_actor)) -> CurrentActor:
-        if actor.role not in allowed_roles:
+    def _dependency(current_user: User = Depends(get_current_user)) -> User:
+        if current_user.role not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Insufficient role permissions for this action.",
+                detail=f"Role '{current_user.role}' is not authorized for this resource.",
             )
-        return actor
+        return current_user
 
-    return _checker
+    return _dependency
 
 
-def require_staff_roles(*allowed_roles: str) -> Callable[[CurrentActor], CurrentActor]:
-    """Dependency factory requiring an authenticated staff User account in allowed roles."""
+require_patient = require_roles([UserRole.PATIENT.value])
+require_doctor_user = require_roles([UserRole.DOCTOR.value])
+require_reception = require_roles([UserRole.RECEPTION.value, UserRole.SUPERADMIN.value])
+require_superadmin = require_roles([UserRole.SUPERADMIN.value])
+require_staff = require_roles([
+    UserRole.DOCTOR.value,
+    UserRole.RECEPTION.value,
+    UserRole.SUPERADMIN.value,
+])
 
-    def _checker(actor: CurrentActor = Depends(get_current_actor)) -> CurrentActor:
-        if actor.user is None or actor.role == "patient" or actor.role not in allowed_roles:
+
+def require_approved_doctor(
+    current_user: User = Depends(require_doctor_user),
+    db: Session = Depends(get_db),
+) -> DoctorProfile:
+    doc = db.query(DoctorProfile).filter(DoctorProfile.user_id == current_user.id).first()
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Doctor profile not found.",
+        )
+    if not doc.is_approved:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your doctor profile is awaiting SuperAdmin approval.",
+        )
+    return doc
+
+
+def get_kiosk_session(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> KioskSessionContext:
+    if not credentials or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Kiosk session token required.",
+        )
+    claims = decode_token(credentials.credentials)
+    if claims.get("token_type") != "kiosk":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Valid hospital kiosk token required.",
+        )
+    return KioskSessionContext(
+        appointment_id=int(claims["appointment_id"]),
+        patient_id=int(claims["patient_id"]),
+        encounter_id=int(claims["encounter_id"]),
+    )
+
+
+def _require_credentials(
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> HTTPAuthorizationCredentials:
+    if not credentials or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication or valid hospital kiosk session token required.",
+        )
+    return credentials
+
+
+def enforce_encounter_scope_if_present(
+    db: Session,
+    encounter_id: int,
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> None:
+    """Enforce role and kiosk ownership strictly via Bearer access or kiosk JWT."""
+    creds = _require_credentials(credentials)
+    claims = decode_token(creds.credentials)
+    token_type = claims.get("token_type")
+    if token_type == "kiosk":
+        if int(claims.get("encounter_id", -1)) != encounter_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Staff authorization required.",
+                detail="Kiosk terminal session is restricted to its assigned encounter.",
             )
-        return actor
+        return
+    if token_type == "access":
+        user = db.query(User).filter(User.id == int(claims["sub"])).first()
+        if not user or not user.is_active:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive account.")
+        if user.role == UserRole.RECEPTION.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Reception accounts cannot access private clinical interview records.",
+            )
+        enc = db.query(Encounter).filter(Encounter.id == encounter_id).first()
+        if not enc:
+            return
+        if user.role == UserRole.PATIENT.value:
+            if not user.patient_profile or enc.patient_id != user.patient_profile.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Patients can only access their own clinical encounters.",
+                )
+        elif user.role == UserRole.DOCTOR.value and enc.appointment:
+            if not enc.appointment.doctor or enc.appointment.doctor.user_id != user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Encounter belongs to another physician's appointment.",
+                )
+        return
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported token type.")
 
-    return _checker
+
+def enforce_patient_scope_if_present(
+    db: Session,
+    patient_id: int,
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> None:
+    creds = _require_credentials(credentials)
+    claims = decode_token(creds.credentials)
+    token_type = claims.get("token_type")
+    if token_type == "kiosk":
+        if int(claims.get("patient_id", -1)) != patient_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Kiosk session is restricted to its checked-in patient.",
+            )
+        return
+    if token_type == "access":
+        user = db.query(User).filter(User.id == int(claims["sub"])).first()
+        if not user or not user.is_active:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive account.")
+        if user.role == UserRole.RECEPTION.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Reception role cannot access clinical consent or medical records.",
+            )
+        if user.role == UserRole.PATIENT.value:
+            if not user.patient_profile or user.patient_profile.id != patient_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Patients can only access their own records.",
+                )
+        return
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported token type.")
+
+
+def enforce_create_encounter_scope(
+    db: Session,
+    patient_id: int,
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> None:
+    creds = _require_credentials(credentials)
+    claims = decode_token(creds.credentials)
+    if claims.get("token_type") != "access":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Portal authentication is required to create standalone encounters.",
+        )
+    user = db.query(User).filter(User.id == int(claims["sub"])).first()
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive account.")
+    if user.role == UserRole.RECEPTION.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Reception accounts cannot initiate private clinical encounters directly.",
+        )
+    if user.role == UserRole.PATIENT.value:
+        if not user.patient_profile or user.patient_profile.id != patient_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Patients can only create encounters for their own profile.",
+            )
+
+
+def enforce_review_actor_if_present(
+    db: Session,
+    encounter_id: int,
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> None:
+    creds = _require_credentials(credentials)
+    claims = decode_token(creds.credentials)
+    if claims.get("token_type") == "kiosk":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Kiosk terminals cannot mark a summary as doctor-reviewed.",
+        )
+    if claims.get("token_type") == "access":
+        user = db.query(User).filter(User.id == int(claims["sub"])).first()
+        if not user or not user.is_active:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive account.")
+        if user.role not in (UserRole.DOCTOR.value, UserRole.SUPERADMIN.value):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only a doctor or SuperAdmin may review or amend a clinical summary.",
+            )
+        enforce_encounter_scope_if_present(db, encounter_id, creds)
+        return
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported token type.")
+
+
+def enforce_list_encounters_scope_if_present(
+    db: Session,
+    credentials: Optional[HTTPAuthorizationCredentials],
+    requested_patient_id: Optional[int],
+) -> tuple[Optional[int], Optional[int]]:
+    """Return (scoped_patient_id, scoped_doctor_id) for authenticated access."""
+    creds = _require_credentials(credentials)
+    claims = decode_token(creds.credentials)
+    if claims.get("token_type") == "kiosk":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Kiosk terminal cannot browse the hospital encounter directory.",
+        )
+    if claims.get("token_type") == "access":
+        user = db.query(User).filter(User.id == int(claims["sub"])).first()
+        if not user or not user.is_active:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive account.")
+        if user.role == UserRole.RECEPTION.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Reception role cannot browse private clinical encounter histories.",
+            )
+        if user.role == UserRole.PATIENT.value:
+            if not user.patient_profile:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patient profile missing.")
+            return user.patient_profile.id, None
+        if user.role == UserRole.DOCTOR.value:
+            if not user.doctor_profile:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Doctor profile missing.")
+            return requested_patient_id, user.doctor_profile.id
+        return requested_patient_id, None
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported token type.")
+
+
+def enforce_patients_directory_if_present(
+    db: Session,
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> None:
+    creds = _require_credentials(credentials)
+    claims = decode_token(creds.credentials)
+    if claims.get("token_type") == "kiosk":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Kiosk session cannot browse patient records.",
+        )
+    if claims.get("token_type") == "access":
+        user = db.query(User).filter(User.id == int(claims["sub"])).first()
+        if not user or not user.is_active:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive account.")
+        if user.role == UserRole.PATIENT.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Patients cannot list other patient records.",
+            )
+        return
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported token type.")

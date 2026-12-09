@@ -1,52 +1,47 @@
-# MediCase System Architecture
+# MediCare Integrated — System Architecture
 
-## 1. High-Level Architecture
+## 1. End-to-End 4-Role & Dual-Intake Architecture
 
-MediCase separates the frontend presentation & browser OCR client from a stateful FastAPI REST API backed by a relational SQLite/PostgreSQL schema managed by Alembic.
+```mermaid
+flowchart TD
+    PatientOnline["Patient Portal (React /patient)"] -->|Book Slot| BookingAPI["FastAPI Slot & Appointment Service"]
+    ReceptionDesk["Reception Desk (React /reception)"] -->|Walk-In Reg + Slot + Code| BookingAPI
+    BookingAPI -->|Atomic Partial Unique Index| DB[("SQLite / Supabase PostgreSQL")]
+    ReceptionDesk -->|Print Single-Use Slip MK-XXXX-XXXX| PatientWalkIn["Walk-In Patient"]
 
-```text
-+-----------------------------------+        HTTPS / Cookies + Bearer + CSRF        +--------------------------------------+
-|  React 18 + Vite + Tailwind SPA   |  <----------------------------------------->  |       FastAPI Backend (/api/v1)      |
-|                                   |                                               |                                      |
-| - Patient Kiosk (/checkin, /kiosk)|                                               | - Auth (Argon2id, JWT, CSRF, RL)     |
-| - Staff Desks (/reception, /nurse,|                                               | - Reception, Tokens, Appointments    |
-|   /doctor, /analytics, /admin)    |                                               | - Bilingual Intake & Demo Rules      |
-| - Public Queue (/queue-display)   |                                               | - Triage Vitals & Escalations        |
-| - Client OCR (PDF.js+Tesseract.js)|                                               | - Private Storage & fpdf2 PDF Export |
-+-----------------------------------+                                               | - Google Gen AI + Fallback Summary   |
-                                                                                    +-------------------+------------------+
-                                                                                                        | SQLAlchemy 2.x
-                                                                                                        v
-                                                                                    +--------------------------------------+
-                                                                                    |     SQLite (dev) / PostgreSQL        |
-                                                                                    |  29 Relational Tables via Alembic    |
-                                                                                    +--------------------------------------+
+    PatientOnline -->|Start Pre-Visit Intake| EncounterEngine["Dual Intake & Consent Engine"]
+    PatientWalkIn -->|Redeem MK Code on Lobby Kiosk /kiosk| KioskRedeem["Kiosk Token Redeemer (SHA-256 -> Scoped JWT)"]
+    KioskRedeem --> EncounterEngine
+
+    EncounterEngine -->|Grouped Bilingual Q&A + Web Speech| RedFlagEngine["Deterministic Red-Flag Rules"]
+    EncounterEngine -->|Client-Side Tesseract.js OCR| DocUpload["Validated Upload Service"]
+    RedFlagEngine --> DB
+    DocUpload --> DB
+
+    EncounterEngine -->|Encounter Complete + Active Consent| SummaryPipeline["Summary Generator"]
+    SummaryPipeline -->|GEMINI_API_KEY configured| GeminiAPI["Google Gemini SDK (Backend Only)"]
+    SummaryPipeline -->|No Key / Quota Exceeded| DemoFallback["Deterministic Offline Fallback"]
+    GeminiAPI --> Delivery["Auto-Deliver Summary (intake_status = summary_ready)"]
+    DemoFallback --> Delivery
+
+    Delivery --> DoctorQueue["Doctor Consultation Queue (/doctor)"]
+    DoctorQueue -->|Start Consult & Review Summary| ConsultWorkspace["Consultation Workspace (/doctor/encounters/:id)"]
+    ConsultWorkspace -->|Compose & Permanently Issue| RxService["Immutable Rx + ReportLab PDF (/prescriptions/:id)"]
+    RxService -->|Download / Print Official PDF| PatientRxPrint["Patient & Reception Print View"]
+    SuperAdmin["SuperAdmin Portal (/admin)"] -->|Approve Doctors / Manage Staff / Analytics| DB
 ```
 
-## 2. Domain Scope & Design Principles
+---
 
-- **Conventional General-Hospital OPD Only**: Configured departments are General Medicine (`GEN_MED`), ENT (`ENT`), Orthopedics (`ORTHO`), Dermatology (`DERM`), and Pediatrics (`PEDS`). No Ayurvedic assessments (`Prakriti`, `Vikriti`, `Dosha`, `Agni`, `Koshta`) are present anywhere in schemas, templates, or UI.
-- **Database Portability**: SQLAlchemy 2.x models and Alembic migrations (`backend/migrations/`) avoid SQLite-only SQL extensions outside dialect-branched token sequence upsert logic (`sqlite_insert` vs `pg_insert` in `app/services/reception.py`), enabling seamless transition to hosted PostgreSQL via `DATABASE_URL`.
-- **Non-Public File Handling**: Uploaded PDFs and images reside under `UPLOAD_DIR` (`./storage/uploads` by default) and are streamed strictly after RBAC + patient-scope checks via `/api/v1/documents/{document_id}/content`.
+## 2. Layered Responsibility Separation
 
-## 3. Core Database Table Groups (`backend/app/models/`)
-
-| Module | Tables | Purpose |
-|---|---|---|
-| `auth.py` | `roles`, `users`, `refresh_sessions`, `audit_events` | Staff accounts, RBAC roles, refresh token rotation families, security/clinical audit trail |
-| `hospital.py` | `departments`, `doctor_profiles`, `doctor_schedules`, `app_settings` | General-hospital departments, OPD rooms, doctor schedules, configurable demo warning rules & queue config |
-| `patient.py` | `patients`, `patient_duplicate_checks`, `appointments`, `encounters`, `opd_token_sequences`, `encounter_status_history` | Synthetic demographics (`uhid`), duplicate review logs, atomic token sequencing, encounter lifecycle |
-| `kiosk.py` | `kiosk_devices`, `visit_checkin_codes` | Registered kiosk device tokens (hashed) and expiring single-use visit check-in codes (hashed) |
-| `intake.py` | `intake_templates`, `intake_template_versions`, `patient_consents`, `interview_answers` | Versioned bilingual templates, explicit consent audit, patient-reported intake answers & uncertainty states |
-| `clinical.py` | `allergen_catalog`, `medicine_ingredient_mappings`, `allergies`, `encounter_vitals`, `red_flag_events`, `encounter_ai_drafts`, `clinical_notes`, `prescriptions` | Allergies, staff-recorded vitals, demo red-flag acknowledgements/overrides, provenance-tagged AI/demo drafts, signed notes, and prescriptions |
-| `document.py` | `medical_documents`, `document_extractions` | Uploaded document metadata, SHA-256 checksums, page counts, raw OCR text, and manual corrections |
-
-## 4. Dual Authentication Contexts
-
-1. **Staff Accounts**: Signed short-lived JWT access token in memory (`Authorization: Bearer ...`) paired with HttpOnly refresh cookies (`medicase_refresh`) supporting rotation + reuse family revocation, plus `X-CSRF-Token` double-submit validation (`medicase_csrf`).
-2. **Patient Kiosk Sessions**: Expiring single-use visit code (`MC-XXXX-XXXX` or signed QR token) redeemed once at `POST /api/v1/kiosk/redeem` in exchange for a scoped `patient` bearer token bound exclusively to `encounter_id` and `patient_id`.
-3. **Kiosk Devices**: Optional hardware kiosk header (`X-Kiosk-Token`) hashed in `kiosk_devices`, assignable and revocable by admins.
-
-## 5. Bilingual PDF Shaping Pipeline
-
-`backend/app/services/pdf_export.py` generates bilingual English + Devanagari Hindi encounter PDFs using `fpdf2==2.9.0` with HarfBuzz (`uharfbuzz==0.57.0`) text shaping and bundled static Noto Sans / Noto Sans Devanagari fonts in `backend/app/assets/fonts/`. Every exported document marks unsigned consultations prominently as `UNREVIEWED DRAFT — NOT A FINAL CLINICAL RECORD`.
+1. **Presentation Layer (`frontend/src/`):**
+   - `layouts/MainLayout.tsx` & `layouts/KioskLayout.tsx`: Dedicated portal chrome vs full-touch lobby kiosk terminal chrome.
+   - `hooks/useAuth.tsx`: Manages portal JWT state; `services/api.ts` persists scoped `kiosk_token` separately in `sessionStorage` so standalone kiosk sessions work safely without portal credentials.
+   - `pages/` & `components/`: Zero direct DB/AI/PDF business logic in components; Pydantic-mirrored TypeScript types handle state transitions cleanly.
+2. **API Gateway Layer (`backend/app/api/v1/`):**
+   - Versioned `/api/v1` routers with `deps.py` role & bearer-scope enforcement (`require_patient`, `require_approved_doctor`, `require_reception`, `require_superadmin`, `get_kiosk_session`, `enforce_encounter_scope_if_present`).
+3. **Domain Service & Rules Layer (`backend/app/services/`, `backend/app/rules/`):**
+   - `appointment_service.py`, `reception_service.py`, `kiosk_service.py`, `consultation_service.py`, `prescription_service.py`, `prescription_pdf_service.py`, `summary_service.py`, `red_flags.py`.
+4. **Persistence Layer (`backend/app/models/`, `backend/app/db/`):**
+   - SQLAlchemy 2.x ORM with foreign keys enforced cleanly across SQLite (`PRAGMA foreign_keys=ON`) and PostgreSQL (`psycopg[binary]` with `prepare_threshold=None` for PgBouncer).

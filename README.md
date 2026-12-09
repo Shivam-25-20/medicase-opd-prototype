@@ -1,140 +1,176 @@
-# MediCase — AI-Assisted Patient Case-Taking & Clinical Documentation System
+# MediCare Integrated: Hospital OPD Appointment, Bilingual Kiosk Intake, Clinical History & Digital Prescription System
 
-> **Academic & Clinical Safety Notice**
-> MediCase is an **educational software prototype** designed for outpatient department (OPD) documentation workflows in a **conventional general hospital**.
-> - It is **not** a validated clinical product or medical device.
-> - It uses **synthetic patient data only**. Never upload or enter real patient records, Aadhaar numbers, or live ABHA IDs.
-> - It **never automatically diagnoses** a patient and **never prescribes or recommends treatment**.
-> - Every AI-assisted or deterministic summary remains an **unverified draft** until reviewed, edited if needed, and signed by an authorized doctor.
-> - All clinical/emergency warning rules are **demonstration rules**; absence of a warning does not confirm clinical safety.
-> - All external integrations (ABHA/ABDM, Hospital HIS/EMR, FHIR) are **Not Connected — Demonstration Only**.
-> - MediCase models **conventional general-hospital OPD** departments only (`GEN_MED`, `ENT`, `ORTHO`, `DERM`, `PEDS`) and excludes Ayurvedic modules or terminology.
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg)](https://fastapi.tiangolo.com/)
+[![React 18](https://img.shields.io/badge/React-18.3-61dafb.svg)](https://react.dev/)
+[![TailwindCSS](https://img.shields.io/badge/TailwindCSS-3.4-38bdf8.svg)](https://tailwindcss.com/)
+[![ReportLab PDF](https://img.shields.io/badge/PDF-ReportLab-red.svg)](https://www.reportlab.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
----
-
-## Core Capabilities
-
-1. **OPD Reception, Patient Search & Duplicate Review**
-   - Patient registration with synthetic UHID generation (`MC-SYN-YYYY-NNNN`), normalized phonetic/phone/DOB duplicate checking, and documented manual confirmation when distinct patients share similar attributes.
-   - Appointment booking (with transaction-safe doctor slot overlap prevention), confirmation, cancellation, and conversion into OPD encounters.
-   - Walk-in encounters with atomic DB-backed per-department daily OPD tokens (`GM-001`, `ENT-001`, etc.), single-use 8-character visit check-in codes (`MC-XXXX-XXXX`, cryptographic hash stored only), revocable QR check-in codes, and printable token slips.
-2. **Bilingual Patient Kiosk Intake (`English` / `हिन्दी`)**
-   - Single-use visit code redemption (`POST /api/v1/kiosk/redeem`) with optional revocable kiosk device tokens (`X-Kiosk-Token`).
-   - Explicit bilingual digital consent enforcement and consent withdrawal before consultation.
-   - Guided multi-step interview (`Present Illness`, `Department Questions`, `Medical History & Allergies`, `Review of Systems`, `Medical Documents`, `Review & Submit`) preserving patient-reported wording and explicit uncertainty states (`reported_present`, `reported_absent`, `not_asked`, `not_provided`, `unable_to_answer`).
-   - Optional Web Speech API voice input / read-aloud with full manual fallback, deterministic emergency symptom warning banners, and a **90-second** inactivity timeout (**15-second** countdown warning).
-3. **Document Upload, Compression & Browser OCR (`PDF.js` + `Tesseract.js`)**
-   - Private non-public document storage (`./storage/uploads`) validating extension, MIME type, magic bytes, 10 MB limit, and max 15 PDF pages.
-   - Client-side JPEG/PNG downscaling before upload, inline PDF/image preview, `Tesseract.js` OCR extraction (`eng`, `hin`, `eng+hin`), cancellation support, and manual fallback/correction preserving raw OCR vs. corrected text provenance.
-4. **Nurse Triage & Vital Signs**
-   - Encounter queue sorted with escalated cases first; vital sign recording (`BP`, `Pulse`, `RR`, `Temperature`, `SpO2`, `Height`, `Weight`) and nurse observations.
-   - Configurable demonstration warning thresholds (`DEMO_LOW_SPO2`, `DEMO_LOW_SBP`, `DEMO_HIGH_SBP`, `DEMO_HIGH_PULSE`, `DEMO_HIGH_TEMP`) that skip missing values without fabrication and support acknowledgement, priority escalation, and reasoned override.
-5. **Doctor OPD Desk, Gemini AI / Deterministic Demo Drafts & Bilingual PDF Export**
-   - Doctor queue management (`call-next`, `call`, `recall`, `no-show`, department `transfer`).
-   - Structured clinical history drafts generated via the official `google-genai` Python SDK when `GEMINI_API_KEY` is configured cleanly, or via an explicit **Deterministic Demo Summary (`Demo Summary — Not AI Generated`)** fallback when unavailable or invalid.
-   - Allergy catalog cross-check (`Penicillin`, `NSAIDs`, `Sulfa`, etc.) during prescription drafting and sign-off; clinical note signing + traceable post-signature amendments; objective follow-up encounter & vital comparison.
-   - Bilingual **English + Devanagari Hindi** encounter PDF export powered by `fpdf2` + HarfBuzz (`uharfbuzz`) and bundled static Noto Sans / Noto Sans Devanagari fonts, stamping unsigned exports as `UNREVIEWED DRAFT — NOT A FINAL CLINICAL RECORD`.
-6. **Public Queue Display, Real Database Analytics & Admin Console**
-   - PII-free public waiting-room board (`/queue-display`) displaying Waiting and Called tokens with doctor & consultation room.
-   - Recharts analytics (`/analytics`) backed by real SQL aggregations with date/department filters and explicit sample sizes (`n`).
-   - Admin Console (`/admin`) for kiosk device tokens, staff & departments overview, versioned bilingual intake template publishing, and audit logs.
+> **ACADEMIC PROTOTYPE NOTICE & NON-CLINICAL DISCLAIMER**  
+> **MediCare Integrated** is an educational demonstration prototype designed for conventional Indian hospital outpatient departments (general OPD, non-Ayurvedic). **It is NOT a certified clinical medical device.** It does not independently diagnose, recommend treatment, or dispense live medical therapy. All patients, clinicians, encounters, documents, and prescriptions in this repository are **100% synthetic**. External national health gateways (ABHA, ABDM, Hospital HIS/EMR, FHIR) are **NOT connected** (`Not connected — demonstration only`).
 
 ---
 
-## Technology Stack
-
-- **Frontend**: React 18, TypeScript, Vite, Tailwind CSS, React Router v7, TanStack Query, React Hook Form + Zod, Axios, Recharts, Lucide React, `pdfjs-dist`, `tesseract.js`, `qrcode.react`, Vitest + Testing Library.
-- **Backend**: Python 3.11+ (verified on 3.13), FastAPI, Uvicorn, SQLAlchemy 2.x, Alembic migrations, Pydantic v2, `argon2-cffi`, `PyJWT`, `google-genai`, `pypdf`, `fpdf2` + `uharfbuzz`, `psycopg[binary]`, `pytest`.
-- **Database**: SQLite for local academic development; PostgreSQL-compatible schema, transactions, and URL normalization (`postgres://` / `postgresql://` -> `postgresql+psycopg://`) for hosted deployment.
+## Table of Contents
+1. [Problem Statement & Integrated OPD Workflow](#problem-statement--integrated-opd-workflow)
+2. [Core User Roles](#core-user-roles)
+3. [Key Capabilities & Features](#key-capabilities--features)
+4. [Architecture & Technology Stack](#architecture--technology-stack)
+5. [Prerequisites](#prerequisites)
+6. [Windows PowerShell Setup & Local Run](#windows-powershell-setup--local-run)
+7. [Automated Test Suite & Frontend Build](#automated-test-suite--frontend-build)
+8. [Deployment Guide (GitHub + Render + Vercel + Supabase)](#deployment-guide-github--render--vercel--supabase)
+9. [Security, Free-Tier Quotas & Known Limitations](#security-free-tier-quotas--known-limitations)
+10. [Documentation Index](#documentation-index)
 
 ---
 
-## Local Setup & Execution
+## 1. Problem Statement & Integrated OPD Workflow
+In busy Indian hospital OPDs, physicians often spend under 3–5 minutes per consultation. Manual demographic registration, repetitive symptom questioning across English/Hindi language barriers, deciphering paper prescriptions/reports, and handwritten prescription pads slow down patient flow.
 
-### 1. Environment Configuration
-Copy the template environment file (keep `.env` out of Git):
+**MediCare Integrated** unifies the full end-to-end OPD lifecycle into one cohesive system:
+1. **Book Appointment (Online or Reception Desk):**
+   - Online patients filter approved physicians by department, browse live open schedule slots, and reserve a slot (`uq_active_doctor_appointment_slot` database constraint prevents double-booking).
+   - Walk-in patients register at the **Reception Desk** (reception assigns an OPD slot, sets a private temporary portal password with forced password rotation on first login, and prints a **single-use Hospital Digital Machine code** `MK-XXXX-XXXX` without printing any password on the slip).
+2. **Pre-Visit Clinical Interview (Online Portal OR Hospital Digital Machine):**
+   - Patients start intake directly from their online portal booking **or** walk up to the lobby **Hospital Digital Machine (`/kiosk`)** and redeem their one-time `MK-XXXX-XXXX` code.
+   - Guided bilingual (`English` / `हिन्दी`) intake with grouped 4–5 question screens, multi-select complaints, Web Speech API dictation (`en-IN` / `hi-IN`) + speech synthesis, client-side **Tesseract.js** OCR for prescriptions/lab reports, and deterministic **emergency red-flag alerts** (`112 / 108`).
+3. **Automatic Summary Delivery to Doctor:**
+   - Upon encounter completion, MediCare automatically organizes answers and OCR findings into a provenance-tagged draft summary (`Patient-reported`, `OCR-extracted`, `AI-organized` via Google Gemini free tier or deterministic offline demo fallback) and delivers it directly to the consulting physician's **Consultation Queue**.
+4. **Doctor Consultation & Immutable Digital Prescription (`RX-YYYY-XXXXXX`):**
+   - The assigned doctor starts consultation, reviews/amends the clinical summary draft (recording versioned `summary_revisions`), opens the **Digital Prescription Composer**, and officially issues & locks a tamper-evident digital prescription.
+   - Issued prescriptions generate downloadable **ReportLab PDFs** printable by both the patient (in their portal) and Reception Desk (to hand a physical printout to walk-in patients).
+
+---
+
+## 2. Core User Roles
+
+| Role | Responsibilities & Access Boundaries |
+| :--- | :--- |
+| **Patient** (`/patient`) | Self-register or sign in with Reception-assigned temporary credentials (`must_change_password`), search approved doctors, book/cancel slots, complete online or kiosk intake, view delivered clinical summaries, view & print issued `RX-YYYY-XXXXXX` PDFs. Isolated strictly to own records. |
+| **Doctor** (`/doctor`) | Self-register (pending SuperAdmin approval before bookable), configure weekly OPD availability windows, review incoming pre-visit intake summaries & red flags in Consultation Queue, start/complete consultations, draft & permanently issue digital prescriptions. Isolated strictly to own appointments. |
+| **Reception Desk** (`/reception`) | Provisioned exclusively by SuperAdmin. Search or register walk-in synthetic patients with a temporary portal password, book OPD slots, issue/re-issue/revoke single-use `MK-XXXX-XXXX` kiosk slips, print **issued** prescriptions (`403` blocked from private clinical interviews/summaries/drafts). |
+| **SuperAdmin** (`/admin`) | Approve/reject doctor registrations, provision Reception Desk accounts, activate/block or remove non-self users, inspect clinic audit logs & operational Recharts analytics (`403` blocked from editing clinical notes as non-physician). |
+
+> **Demo Authentication Notice:** Local development demo accounts are seeded only when `ENVIRONMENT != "production"`. Never ship local evaluation passwords or `.env` files to production.
+
+---
+
+## 3. Key Capabilities & Features
+
+- **Double-Booking Prevention:** Database partial unique index `uq_active_doctor_appointment_slot` ensures two patients cannot concurrently reserve the same doctor/date/time slot unless cancelled.
+- **Single-Use Kiosk Check-In Tokens:** Kiosk codes (`MK-XXXX-XXXX`) are stored as SHA-256 digests (`code_hash`), expire after `KIOSK_CODE_TTL_MINUTES`, revoke prior unredeemed codes when re-issued, and mint short-lived encounter-scoped kiosk JWTs upon single-use redemption.
+- **Argon2id & Brute-Force Protection:** Passwords use `argon2-cffi`; logins lock for 15 minutes (`429`) after 5 consecutive failures per email/IP.
+- **Bilingual English & Hindi:** Centralized dictionaries (`frontend/src/i18n/`) across patient registration, consent templates, guided questions, validation errors, and red-flag instructions.
+- **Document Processing & OCR Privacy:** PDF/JPEG/PNG validation + randomized hexadecimal storage names prevent path traversal; Tesseract.js OCR runs locally in the browser.
+- **Immutable Prescriptions + ReportLab PDF:** Once issued, `POST/PUT` edits return `409 Conflict`. Issued prescriptions render formatted ReportLab A4 PDFs with academic disclaimers.
+
+---
+
+## 4. Architecture & Technology Stack
+
+- **Frontend:** React 18, Vite, TypeScript, Tailwind CSS, React Router v6, TanStack React Query, React Hook Form + Zod, Recharts, Lucide React, Tesseract.js, Browser Web Speech API.
+- **Backend:** Python 3.11+ (tested on 3.13), FastAPI, Uvicorn, SQLAlchemy 2.x, SQLite (local) / PostgreSQL via `psycopg[binary]` (Supabase), Pydantic v2, `google-genai` SDK, `argon2-cffi`, `PyJWT`, `reportlab`, `python-multipart`.
+- **Testing:** `pytest` + Starlette `TestClient` (`HTTPX`) + TypeScript (`tsc`) + Vite production build.
+
+---
+
+## 5. Prerequisites
+- **Python:** 3.11, 3.12, or 3.13 (`python --version`)
+- **Node.js:** v18+ / v20+ / v24+ (`node --version` & `npm --version`)
+
+---
+
+## 6. Windows PowerShell Setup & Local Run
+
+### Step 1: Configure Virtual Environment & Backend Dependencies
+```powershell
+cd d:\medikiosk-integrated
+python -m venv venv
+.\venv\Scripts\python.exe -m pip install --upgrade pip
+.\venv\Scripts\pip.exe install -r backend\requirements.txt
+```
+
+### Step 2: Configure Environment Variables
+Copy `.env.example` to `.env` (never commit `.env`):
 ```powershell
 Copy-Item .env.example .env
 ```
-Important variables in `.env`:
-- `SECRET_KEY`: Random 64-char hex secret for JWT signing (`python -c "import secrets; print(secrets.token_hex(32))"`). In `production`, placeholder or weak secrets are rejected on startup.
-- `DATABASE_URL`: Defaults to `sqlite:///./medicase_dev.db`.
-- `GEMINI_API_KEY`: **Optional**. Leave empty to run cleanly in deterministic Demo Summary mode. If supplied, it stays strictly in backend `.env` and is **never** sent to the browser or committed to Git.
+Set a strong local password in `.env` for development demo accounts (`SEED_DEMO_PASSWORD=YourLocalDemoPass@2026`). Optionally set `GEMINI_API_KEY` (leave empty to use the clearly labelled deterministic demo summary fallback).
 
-### 2. Backend Setup (FastAPI + Alembic + Seed)
+### Step 3: Seed Synthetic Demo Data (Optional Standalone Run)
+Starting the backend automatically creates tables and seeds development data if empty; you can also run:
 ```powershell
-cd backend
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-
-# Apply all database tables via Alembic
-alembic upgrade head
+Set-Location d:\medikiosk-integrated
+.\venv\Scripts\python.exe -m backend.app.db.seed
+```
+For production databases (catalogs only — zero demo credentials):
+```powershell
+.\venv\Scripts\python.exe -m backend.app.db.seed --catalogs-only
 ```
 
-Choose one seeding mode:
-- **Catalogs only (safe for any environment, creates NO user accounts or synthetic patients):**
-  ```powershell
-  python -m app.db.seed --catalogs-only
-  ```
-- **Local Academic Demo Mode (creates reference catalogs, synthetic patients, and ephemeral random local-dev passwords printed once to stdout unless `--demo-password` or `SEED_DEMO_PASSWORD` is provided):**
-  ```powershell
-  python -m app.db.seed
-  ```
-  Demo usernames created in local-dev seed mode: `reception.demo`, `nurse.demo`, `dr.genmed`, `dr.ent`, and `admin.demo`. No hardcoded passwords are stored in source control.
-
-Start the backend API server:
+### Step 4: Install Frontend Packages & Run Both Servers
 ```powershell
-uvicorn app.main:app --reload --port 8000
-```
-API docs: `http://localhost:8000/docs` • Health probe: `http://localhost:8000/health`
-
-### 3. Frontend Setup (React + Vite)
-```powershell
-cd frontend
+cd d:\medikiosk-integrated\frontend
 npm install
-npm run dev
 ```
-Open `http://localhost:5173`.
+Open two PowerShell terminals:
+- **Terminal 1 (Backend API on port 8000):**
+  ```powershell
+  Set-Location d:\medikiosk-integrated
+  .\venv\Scripts\uvicorn.exe backend.app.main:app --host 127.0.0.1 --port 8000 --reload
+  ```
+- **Terminal 2 (Frontend Vite Dev Server on port 5173):**
+  ```powershell
+  npm run dev --prefix d:\medikiosk-integrated\frontend
+  ```
+Open **http://localhost:5173** in your browser. Interactive OpenAPI Swagger docs are at **http://localhost:8000/docs**.
 
 ---
 
-## Optional Gemini API Setup (Free Tier)
-
-1. Obtain a free-tier API key from Google AI Studio (`aistudio.google.com`). Free-tier usage is subject to Google's current rate/daily quotas and regional terms; billing is only incurred if you enable paid billing in Google Cloud.
-2. Add `GEMINI_API_KEY=...` to your local `.env` (or hosting provider environment settings). Never prefix it with `VITE_`.
-3. If `GEMINI_API_KEY` is blank, rate-limited, offline, or returns malformed JSON, MediCase logs the event and automatically switches to **Demo Summary — Not AI Generated (`deterministic_demo`)** without blocking doctor workflows.
-
----
-
-## Testing & Quality Verification
+## 7. Automated Test Suite & Frontend Build
 
 ```powershell
-# Backend tests (from backend/)
-pytest -v
+# Backend full integration & unit test suite (requires zero external API keys)
+Set-Location d:\medikiosk-integrated
+.\venv\Scripts\pytest.exe backend\tests -v
 
-# Frontend static checks, unit/workflow tests, and production bundle (from frontend/)
-npm run typecheck
-npm run lint
-npm test
-npm run build
+# Frontend TypeScript check & production Vite build
+npm run build --prefix d:\medikiosk-integrated\frontend
 ```
 
 ---
 
-## Deployment Configuration (Free-Tier Friendly, No Docker Required)
+## 8. Deployment Guide (GitHub + Render + Vercel + Supabase)
 
-- **`render.yaml` & `backend/Procfile`**: Configures the FastAPI service (`alembic upgrade head && python -m app.db.seed --catalogs-only && uvicorn app.main:app --host 0.0.0.0 --port $PORT`) with `APP_ENV=production`, `COOKIE_SECURE=true`, generated `SECRET_KEY`, and `/health` check.
-- **`frontend/vercel.json`**: Configures SPA fallback rewrites (`/(.*) -> /index.html`) and security headers for Vercel/static frontend hosting. Set `VITE_API_BASE_URL` to your deployed backend URL (e.g. `https://your-api.onrender.com/api/v1`) and add your frontend origin to `CORS_ORIGINS` on the backend.
-- **Persistence Note**: Free web hosting tiers often have ephemeral local disks; configure a hosted PostgreSQL `DATABASE_URL` instead of SQLite if encounter data or uploaded documents need to survive restarts.
+1. **Supabase (PostgreSQL Database):**
+   - Create a free Supabase project and copy the Transaction or Session Pooler Postgres URI (`postgresql://...`).
+   - MediCare automatically normalizes `postgres://` / `postgresql://` to `postgresql+psycopg://` and configures `prepare_threshold=None` for PgBouncer compatibility.
+2. **Render (Backend via [render.yaml](file:///d:/medikiosk-integrated/render.yaml)):**
+   - Connect your GitHub repository to Render (`Web Service`, Python runtime) with **Root Directory** left **blank** (repository root) so `backend.app.main:app` resolves cleanly.
+   - Start command: `uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT`.
+   - Set environment variables: `ENVIRONMENT=production`, `DATABASE_URL` (Supabase Session Pooler URI with `sslmode=require`), `CORS_ORIGINS` (your exact `https://your-app.vercel.app` URL — never `*`), `JWT_SECRET_KEY` (auto-generated by Render Blueprint or 64-char hex secret), and optional `GEMINI_API_KEY`.
+   - When overwriting an older deployment's Supabase database, reset legacy tables before deploying so the schema initializes cleanly.
+   - In `ENVIRONMENT=production`, startup seeds only clinical specialties (`--catalogs-only`), and refuses placeholder JWT secrets. To load optional synthetic demo accounts on Render Shell, set `SEED_DEMO_PASSWORD` (8+ chars) and run `python -m backend.app.db.seed --seed-demo`.
+3. **Vercel (Frontend via [frontend/vercel.json](file:///d:/medikiosk-integrated/frontend/vercel.json)):**
+   - Set **Root Directory** to `frontend`.
+   - Set `VITE_API_BASE_URL` to `https://<your-render-service>.onrender.com/api/v1`.
+   - **Never** add `GEMINI_API_KEY` or `JWT_SECRET_KEY` to Vercel frontend env vars.
 
 ---
 
-## Additional Documentation
+## 9. Security, Free-Tier Quotas & Known Limitations
+- **Free-Tier Hosting Limits:** Render free tier sleeps after inactivity (~30–60s cold start) and uses an ephemeral local filesystem (`backend/uploads/` files do not persist across redeploys or restarts unless moved to object storage like S3/R2/Supabase Storage).
+- **Gemini Free Tier Limits:** Calls stay strictly on the Python backend; rate limits or missing keys fall back transparently to `deterministic_demo_fallback`.
+- **Browser Web Speech API:** Requires Chrome/Edge or supported browsers over HTTPS/localhost; speech synthesis/recognition availability varies by OS/browser (text & touch choices remain available everywhere).
+- **ABHA / ABDM / HIS / FHIR:** Not connected (`GET /api/v1/integrations/status` reports `Not connected — demonstration only`).
 
-- [Architecture & Data Model](docs/ARCHITECTURE.md)
-- [API Reference](docs/API_REFERENCE.md)
-- [Security, Privacy & Clinical Safety](docs/SECURITY_AND_SAFETY.md)
-- [Classroom & Live Demo Script](docs/DEMO_SCRIPT.md)
-#   m e d i c a s e - o p d - p r o t o t y p e  
- 
+---
+
+## 10. Documentation Index
+- [System Architecture](file:///d:/medikiosk-integrated/docs/ARCHITECTURE.md)
+- [Database Schema](file:///d:/medikiosk-integrated/docs/DATABASE.md)
+- [REST API Reference](file:///d:/medikiosk-integrated/docs/API.md)
+- [Security & Data Protection Policy](file:///d:/medikiosk-integrated/docs/SECURITY.md)
+- [5-Minute Academic Demo Script](file:///d:/medikiosk-integrated/docs/DEMO_SCRIPT.md)

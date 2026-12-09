@@ -1,97 +1,92 @@
-"""FastAPI application entrypoint for MediCase backend."""
-
+import logging
 from contextlib import asynccontextmanager
-from pathlib import Path
-
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi import FastAPI, Request, status, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
+from backend.app.config import settings
+from backend.app.db.database import Base, engine, SessionLocal, get_db
+from backend.app.db.seed import seed_database
+from backend.app.api.v1.api import api_router
+from backend.app.api.v1.endpoints.health import get_health_status
 
-from app.api.router import api_router
-from app.api.routes.health import health_check
-from app.core.config import Settings, get_settings
-from app.db.session import get_db
-from app.schemas.common import ApiErrorResponse, ApiResponse, ErrorDetail
-from app.schemas.health import HealthStatusData
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger("medicare")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Prepare non-public upload storage directory on startup."""
-    cfg: Settings = getattr(app.state, "settings", get_settings())
-    Path(cfg.UPLOAD_DIR).mkdir(parents=True, exist_ok=True)
+    logger.info("Initializing MediCare Integrated database tables...")
+    Base.metadata.create_all(bind=engine)
+
+    db = SessionLocal()
+    try:
+        catalogs_only = settings.ENVIRONMENT == "production"
+        seed_database(db, catalogs_only=catalogs_only)
+    except Exception as e:
+        logger.error(f"Error seeding database: {e}")
+    finally:
+        db.close()
+
+    logger.info("MediCare Integrated backend initialized successfully.")
     yield
+    logger.info("MediCare Integrated backend shutting down.")
 
 
-def create_app(settings_override: Settings | None = None) -> FastAPI:
-    """Application factory configured with CORS, exception handlers, and v1 routes."""
-    settings = settings_override or get_settings()
+app = FastAPI(
+    title="MediCare Integrated OPD & Digital Prescription API",
+    description=(
+        "Academic Prototype: Integrated Hospital OPD Booking, Bilingual Kiosk Intake, "
+        "AI Clinical History Summary, and Immutable Digital Prescription System.\n\n"
+        "DISCLAIMER: EDUCATIONAL DEMONSTRATION ONLY. NOT A CLINICAL MEDICAL DEVICE. "
+        "ALL DATA AND DOCUMENTS ARE 100% SYNTHETIC."
+    ),
+    version="2.0.0",
+    lifespan=lifespan
+)
 
-    is_prod = settings.APP_ENV == "production"
-    app = FastAPI(
-        title=f"{settings.APP_NAME} — General Hospital OPD Case-Taking API",
-        description=(
-            "Academic prototype for bilingual OPD case-taking, triage documentation, "
-            "OCR text review, and AI-assisted structured history drafting."
-        ),
-        version="0.2.0",
-        lifespan=lifespan,
-        docs_url=None if is_prod else "/docs",
-        redoc_url=None,
-        openapi_url=None if is_prod else "/openapi.json",
+allow_creds = "*" not in settings.CORS_ORIGINS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=allow_creds,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(api_router, prefix="/api/v1")
+
+
+@app.get("/health", tags=["System Health"])
+def root_health(db: Session = Depends(get_db)):
+    """Top-level health endpoint for Render / cloud platform probes."""
+    return get_health_status(db=db)
+
+
+@app.get("/")
+def root():
+    return {
+        "project": "MediCare Integrated OPD & Digital Prescription System",
+        "scope": "General Hospital OPD (Non-Ayurvedic)",
+        "type": "Educational Academic Prototype",
+        "documentation": "/docs",
+        "health_check": "/api/v1/health",
+        "integration_status": "/api/v1/integrations/status",
+        "disclaimer": "All records are synthetic. Not for live clinical use."
+    }
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled error processing {request.method} {request.url.path}: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "success": False,
+            "message": "An internal server error occurred. Check backend logs.",
+            "errors": [str(exc)] if settings.ENVIRONMENT == "development" else ["Internal server error"]
+        }
     )
-    app.state.settings = settings
-    if settings_override is not None:
-        app.dependency_overrides[get_settings] = lambda: settings
-
-    @app.middleware("http")
-    async def add_security_headers(request: Request, call_next):
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=()")
-        return response
-
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.CORS_ORIGINS,
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Kiosk-Token"],
-    )
-
-    @app.exception_handler(HTTPException)
-    async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
-        body = ApiErrorResponse(
-            error=ErrorDetail(
-                code=f"HTTP_{exc.status_code}",
-                message=str(exc.detail),
-            )
-        )
-        return JSONResponse(status_code=exc.status_code, content=body.model_dump(), headers=exc.headers)
-
-    @app.exception_handler(RequestValidationError)
-    async def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
-        first_err = exc.errors()[0] if exc.errors() else {"msg": "Invalid request payload."}
-        loc = ".".join(str(part) for part in first_err.get("loc", []))
-        msg = first_err.get("msg", "Invalid request payload.")
-        detail = f"{loc}: {msg}" if loc else msg
-        body = ApiErrorResponse(error=ErrorDetail(code="VALIDATION_ERROR", message=detail))
-        return JSONResponse(status_code=422, content=body.model_dump())
-
-    @app.get("/health", response_model=ApiResponse[HealthStatusData], tags=["Health"])
-    def root_health(
-        db: Session = Depends(get_db),
-        cfg: Settings = Depends(get_settings),
-    ) -> JSONResponse:
-        """Top-level health endpoint for deployment platform probes."""
-        return health_check(db=db, settings=cfg)
-
-    app.include_router(api_router, prefix=settings.API_V1_PREFIX)
-    return app
-
-
-app = create_app()

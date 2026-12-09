@@ -1,175 +1,80 @@
-"""Schemas for appointments, walk-in encounters, OPD tokens, and visit check-in codes."""
-
 from datetime import date, datetime
-from typing import Literal
-
-from pydantic import BaseModel, Field, model_validator
-
-from app.schemas.common import ORMBaseSchema
+from typing import Optional
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
-LanguageCode = Literal["en", "hi"]
+class WalkInPatientCreateRequest(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=150)
+    age: int = Field(..., ge=0, le=125)
+    gender: str = Field(...)
+    preferred_language: str = Field(default="en")
+    contact_phone: Optional[str] = Field(default=None, max_length=30)
+    blood_group: Optional[str] = Field(default=None, max_length=10)
+    email: Optional[EmailStr] = None
+    temporary_password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("preferred_language")
+    @classmethod
+    def check_lang(cls, v: str) -> str:
+        return v if v in ("en", "hi") else "en"
 
 
-class AppointmentCreateRequest(BaseModel):
-    """Receptionist request to schedule an OPD appointment."""
-
+class WalkInPatientOut(BaseModel):
     patient_id: int
-    department_id: int
-    doctor_id: int | None = None
-    start_at: datetime
-    end_at: datetime
-    reason: str | None = Field(default=None, max_length=255)
-
-    @model_validator(mode="after")
-    def validate_interval(self) -> "AppointmentCreateRequest":
-        if self.end_at <= self.start_at:
-            raise ValueError("end_at must be strictly after start_at.")
-        return self
+    user_id: int
+    patient_ref: str
+    full_name: str
+    age: int
+    gender: str
+    preferred_language: str
+    contact_phone: Optional[str] = None
+    email: str
 
 
-class AppointmentOut(ORMBaseSchema):
-    """OPD appointment details."""
-
-    id: int
-    appointment_code: str
+class ReceptionAppointmentCreateRequest(BaseModel):
     patient_id: int
-    patient_uhid: str | None = None
-    patient_name: str | None = None
-    department_id: int
-    department_name: str | None = None
-    doctor_id: int | None
-    doctor_name: str | None = None
-    start_at: datetime
-    end_at: datetime
-    status: str
-    reason: str | None
-    created_at: datetime
+    doctor_id: int
+    date: date
+    start_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    reason: Optional[str] = Field(default="", max_length=500)
+    issue_kiosk_code: bool = Field(default=True)
 
 
-class WalkInCreateRequest(BaseModel):
-    """Receptionist request to register a walk-in OPD encounter."""
-
-    patient_id: int
-    department_id: int
-    doctor_id: int | None = None
-    selected_language: LanguageCode = "en"
-    issue_visit_code: bool = True
-
-
-class AppointmentCheckInRequest(BaseModel):
-    """Optional overrides when converting a confirmed/scheduled appointment to an active encounter."""
-
-    selected_language: LanguageCode = "en"
-    issue_visit_code: bool = True
-
-
-class VisitCodeOut(BaseModel):
-    """One-time plain visit code & opaque QR token returned only at issuance."""
-
-    visit_code_id: int
-    encounter_id: int
-    visit_code: str
-    qr_token: str
-    expires_at: datetime
-    token_display: str
-    note: str = "Single-use code; only its cryptographic hash is stored in the database."
-
-
-class EncounterOut(ORMBaseSchema):
-    """OPD encounter summary for reception and clinical workflows."""
-
-    id: int
-    encounter_code: str
-    patient_id: int
-    patient_uhid: str | None = None
-    patient_name: str | None = None
-    department_id: int
-    department_code: str | None = None
-    department_name: str | None = None
-    department_name_hi: str | None = None
-    room_number: str | None = None
-    doctor_id: int | None
-    doctor_name: str | None = None
-    appointment_id: int | None
-    encounter_type: str
-    service_date: date
-    token_number: int
-    token_display: str
-    status: str
-    selected_language: str
-    is_escalated: bool
-    created_at: datetime
-
-
-class WalkInOrCheckInOut(BaseModel):
-    """Combined response when creating an encounter and optionally issuing a check-in code."""
-
-    encounter: EncounterOut
-    visit_code_details: VisitCodeOut | None = None
-
-
-class TokenSlipOut(BaseModel):
-    """Printable token slip metadata (without storing or re-exposing raw secret codes)."""
-
-    hospital_name: str
-    academic_disclaimer: str
-    encounter_id: int
-    encounter_code: str
-    token_display: str
-    service_date: date
-    department_name: str
-    department_name_hi: str
-    room_number: str | None
-    doctor_name: str | None
-    patient_uhid: str
+class KioskVisitCodeIssueOut(BaseModel):
+    code_id: int
+    appointment_id: int
+    appointment_ref: str
+    token_number: Optional[str] = None
+    kiosk_code: str
+    code_hint: str
+    patient_ref: str
     patient_name: str
-    has_active_visit_code: bool
-    visit_code_expires_at: datetime | None
-    instructions_en: str
-    instructions_hi: str
+    doctor_name: str
+    room_number: Optional[str] = None
+    date: date
+    start_time: str
+    expires_at: datetime
 
 
-class KioskRedeemRequest(BaseModel):
-    """Patient kiosk check-in payload accepting either visit_code or opaque qr_token."""
-
-    visit_code: str | None = Field(default=None, min_length=4, max_length=32)
-    qr_token: str | None = Field(default=None, min_length=16, max_length=256)
-
-    @model_validator(mode="after")
-    def require_code_or_qr(self) -> "KioskRedeemRequest":
-        if not self.visit_code and not self.qr_token:
-            raise ValueError("Provide either visit_code or qr_token.")
-        return self
-
-
-class KioskRedeemResponse(BaseModel):
-    """Minimal safe encounter launch payload after atomic single-use code redemption."""
-
-    patient_token: str
-    token_type: Literal["bearer"] = "bearer"
-    encounter_id: int
-    encounter_code: str
-    token_display: str
-    department_code: str
-    department_name: str
-    department_name_hi: str
-    selected_language: str
-    kiosk_inactivity_timeout_seconds: int
-    kiosk_warning_seconds: int
-
-
-class KioskStaffUnlockRequest(BaseModel):
-    """Staff kiosk unlock check requiring both authenticated staff session and Staff Lock PIN."""
-
-    staff_pin: str = Field(..., min_length=4, max_length=12, pattern=r"^\d+$")
-
-
-class KioskStaffUnlockResponse(BaseModel):
-    """Confirmation of authorized staff kiosk mode unlock."""
-
-    unlocked: bool
-    staff_username: str
-    staff_role: str
-    auto_lock_seconds: int
-    warning_seconds: int
+class ReceptionQueueRow(BaseModel):
+    appointment_id: int
+    appointment_ref: str
+    token_number: Optional[str] = None
+    patient_id: int
+    patient_ref: str
+    patient_name: str
+    doctor_id: int
+    doctor_name: str
+    specialty_name: Optional[str] = None
+    room_number: Optional[str] = None
+    booking_channel: str
+    date: date
+    start_time: str
+    end_time: str
+    status: str
+    intake_status: str
+    active_kiosk_code_id: Optional[int] = None
+    active_kiosk_code_hint: Optional[str] = None
+    prescription_id: Optional[int] = None
+    prescription_status: Optional[str] = None
+    has_red_flags: bool = False
