@@ -28,10 +28,14 @@ const SAMPLE_TEMPLATE_SCHEMA = {
     {
       key: "chief_complaint",
       section: "present_illness",
-      type: "text",
+      type: "multi_choice_with_text",
       required: true,
       label_en: "What is your main health concern today?",
       label_hi: "आज आपकी मुख्य स्वास्थ्य समस्या क्या है?",
+      chips: [
+        { value: "fever_chills", en: "Fever & Chills", hi: "बुखार और ठंड लगना" },
+        { value: "chest_pain", en: "Chest Pain / Discomfort", hi: "सीने में दर्द" },
+      ],
     },
     {
       key: "onset",
@@ -249,38 +253,52 @@ describe("Phase 4 Bilingual Patient Kiosk & Intake Workflows", () => {
 
     expect(await screen.findByText("Patient Consent for OPD Case-Taking")).toBeInTheDocument();
 
-    // Accept consent -> Step 1 Present Illness
+    // Accept consent -> Q1 Chief Complaint (clickable option + text + progress counter)
     fireEvent.click(screen.getByRole("button", { name: /I Agree/i }));
     expect(await screen.findByText("What is your main health concern today?")).toBeInTheDocument();
+    expect(screen.getByText(/0 of 6 answered \(0%\)/i)).toBeInTheDocument();
 
-    // Fill Present Illness and move to Step 2 (Department Questions)
+    fireEvent.click(screen.getByRole("button", { name: "Fever & Chills" }));
     fireEvent.change(screen.getByLabelText(/What is your main health concern today/i), {
       target: { value: "High fever since two days" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Sudden" }));
-    fireEvent.click(screen.getByRole("button", { name: "1-3 days" }));
-    fireEvent.click(screen.getByRole("button", { name: /Save & Continue/i }));
+    expect(screen.getByText(/1 of 6 answered/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Next Question/i }));
 
-    // Verify conditional follow-up question appears ONLY after Fever chip is selected
+    // Q2 Onset
+    expect(await screen.findByText("How did this problem start?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Sudden" }));
+    fireEvent.click(screen.getByRole("button", { name: /Previous/i }));
+    expect(await screen.findByText("What is your main health concern today?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Next Question/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Next Question/i }));
+
+    // Q3 Duration
+    expect(await screen.findByText("How long have you had these symptoms?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "1-3 days" }));
+    fireEvent.click(screen.getByRole("button", { name: /Next Question/i }));
+
+    // Q4 Department Questions -> Verify conditional follow-up question appears ONLY after Fever chip is selected
     expect(await screen.findByText("Select any symptoms you are experiencing:")).toBeInTheDocument();
     expect(screen.queryByText(/highest reading/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Fever" }));
+    fireEvent.click(screen.getByRole("button", { name: /Next Question/i }));
     expect(await screen.findByText(/highest reading/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Next Question/i }));
 
-    // Advance through Medical History & Review of Systems to final submission
-    fireEvent.click(screen.getByRole("button", { name: /Save & Continue/i }));
+    // Q6 Medical History (Allergies)
     expect(await screen.findByText(/medicine allergies/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Next Question/i }));
 
-    fireEvent.click(screen.getByRole("button", { name: /Save & Continue/i }));
+    // Q7 Review of Systems
     expect(await screen.findByText(/Mark each body system accurately/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Reported Absent" }));
+    fireEvent.click(screen.getByRole("button", { name: /Next: Medical Documents/i }));
 
-    // Step 5: Medical Documents (Optional)
-    fireEvent.click(screen.getByRole("button", { name: /Save & Continue/i }));
+    // Medical Documents (Optional) -> Review & Submit
     expect(await screen.findByText("Medical Documents & OCR Extraction")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /Save & Continue/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Next: Review & Submit/i }));
     expect(await screen.findByRole("heading", { name: "Review & Submit" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Submit to OPD Queue/i }));

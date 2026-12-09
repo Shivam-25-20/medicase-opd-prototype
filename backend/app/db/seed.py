@@ -77,16 +77,25 @@ def seed_reference_catalogs(db: Session) -> dict[str, Any]:
             db.add(template)
             db.flush()
 
-        existing_v1 = db.scalar(
-            select(IntakeTemplateVersion).where(
-                IntakeTemplateVersion.template_id == template.id,
-                IntakeTemplateVersion.version_number == 1,
+        latest_ver = db.scalar(
+            select(IntakeTemplateVersion)
+            .where(IntakeTemplateVersion.template_id == template.id)
+            .order_by(IntakeTemplateVersion.version_number.desc())
+        )
+        expected_common_count = len(COMMON_HISTORY_QUESTIONS)
+        expected_dept_count = len(tmpl_cfg["specific_questions"])
+        needs_new_version = latest_ver is None or (
+            isinstance(latest_ver.schema_json, dict)
+            and (
+                len(latest_ver.schema_json.get("common_questions", [])) < expected_common_count
+                or len(latest_ver.schema_json.get("department_questions", [])) < expected_dept_count
             )
         )
-        if existing_v1 is None:
+        if needs_new_version:
+            next_ver_num = (latest_ver.version_number + 1) if latest_ver else 1
             schema_json = {
                 "department_code": dept_code,
-                "version": 1,
+                "version": next_ver_num,
                 "common_questions": COMMON_HISTORY_QUESTIONS,
                 "department_questions": tmpl_cfg["specific_questions"],
                 "review_of_systems": REVIEW_OF_SYSTEMS_QUESTIONS,
@@ -94,7 +103,7 @@ def seed_reference_catalogs(db: Session) -> dict[str, Any]:
             db.add(
                 IntakeTemplateVersion(
                     template_id=template.id,
-                    version_number=1,
+                    version_number=next_ver_num,
                     schema_json=schema_json,
                     is_published=True,
                 )

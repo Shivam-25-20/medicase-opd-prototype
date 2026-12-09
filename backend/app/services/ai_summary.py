@@ -142,8 +142,11 @@ def build_deterministic_summary_payload(
     severity_raw = _format_answer_text(by_key.get("severity"))
     prog_raw = _format_answer_text(by_key.get("progression"))
     loc_raw = _format_answer_text(by_key.get("location_and_character"))
+    pain_loc_raw = _format_answer_text(by_key.get("pain_location"))
+    timing_raw = _format_answer_text(by_key.get("timing_pattern"))
     agg_raw = _format_answer_text(by_key.get("aggravating_factors"))
     rel_raw = _format_answer_text(by_key.get("relieving_factors"))
+    assoc_raw = _format_answer_text(by_key.get("associated_symptoms"))
 
     dept_parts: list[str] = []
     for a in answers:
@@ -157,26 +160,42 @@ def build_deterministic_summary_payload(
         f"Onset: {onset_raw}" if onset_raw else None,
         f"Duration: {duration_raw}" if duration_raw else None,
         f"Severity: {severity_raw}" if severity_raw else None,
-        f"Progression: {prog_raw}" if prog_raw else None,
         f"Location/Character: {loc_raw}" if loc_raw else None,
+        f"Body Region: {pain_loc_raw}" if pain_loc_raw else None,
+        f"Progression: {prog_raw}" if prog_raw else None,
+        f"Timing Pattern: {timing_raw}" if timing_raw else None,
         f"Aggravating factors: {agg_raw}" if agg_raw else None,
         f"Relieving factors: {rel_raw}" if rel_raw else None,
+        f"Associated symptoms: {assoc_raw}" if assoc_raw else None,
         *dept_parts,
     ]
     deterministic_hpi = "; ".join(seg for seg in hpi_segments if seg) or "No present-illness intake answers recorded yet."
 
     past_cond_raw = _format_answer_text(by_key.get("past_conditions"))
-    med_hist_text = past_cond_raw or "Not provided by patient."
+    past_hosp_raw = _format_answer_text(by_key.get("past_hospitalizations"))
+    med_hist_parts = [p for p in (past_cond_raw, f"Hospitalizations/Surgeries: {past_hosp_raw}" if past_hosp_raw else None) if p]
+    med_hist_text = "; ".join(med_hist_parts) if med_hist_parts else "Not provided by patient."
     surg_text = (
-        "Patient selected past surgery / hospitalization in medical history; details require doctor verification."
-        if past_cond_raw and ("previous_surgery" in past_cond_raw.lower() or "surgery" in past_cond_raw.lower())
-        else "No surgical history explicitly reported on intake."
+        f"Patient-reported hospitalization/surgical history: {past_hosp_raw}"
+        if past_hosp_raw and ("yes" in past_hosp_raw.lower())
+        else (
+            "Patient selected past surgery / hospitalization in medical history; details require doctor verification."
+            if past_cond_raw and ("previous_surgery" in past_cond_raw.lower() or "surgery" in past_cond_raw.lower())
+            else "No surgical history explicitly reported on intake."
+        )
     )
 
     meds_raw = _format_answer_text(by_key.get("current_medications"))
+    adherence_raw = _format_answer_text(by_key.get("medication_adherence"))
     med_items = [m.strip() for m in meds_raw.split(",") if m.strip()] if meds_raw else []
+    if adherence_raw:
+        med_items.append(f"Adherence/Changes: {adherence_raw}")
 
-    fam_raw = _format_answer_text(by_key.get("family_and_personal_history")) or "Not provided."
+    fam_parts = [
+        _format_answer_text(by_key.get("family_and_personal_history")),
+        (lambda x: f"Lifestyle: {x}" if x else None)(_format_answer_text(by_key.get("lifestyle_habits"))),
+    ]
+    fam_raw = "; ".join(p for p in fam_parts if p) or "Not provided."
 
     ros_list = [
         {
